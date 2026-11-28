@@ -462,6 +462,30 @@ typedef struct VSurf {
     HWND prev_fg;    /* the foreground window just before this one was shown */
 } VSurf;
 
+/* vs_set_wakes_loop: the surfaces whose queued events end ANOTHER surface's
+   wait on this thread. Win32 delivers every window's messages through one
+   thread queue, but the wait returns only for its own surface's ring, so a
+   tap on a second window (a kiosk monitor) was dispatched into that window's
+   ring and the loop slept on. Opt-in, never every surface: a display-only
+   window that nobody drains would hold an event forever and turn every wait
+   into a spin. A small fixed table: a loop serves a handful of windows. */
+#define VS_WAKERS 16
+static VSurf *vs_wakers[VS_WAKERS];
+
+/* Another registered surface has events waiting: the caller's loop must
+   turn (VS_EV_TIMER) so its poll source drains them. */
+static int wakers_pending(VSurf *self) {
+    for (int i = 0; i < VS_WAKERS; i++) {
+        VSurf *o = vs_wakers[i];
+        if (o && o != self && o->evq_len > 0) return 1;
+    }
+    return 0;
+}
+
+static void wakers_drop(VSurf *s) {
+    for (int i = 0; i < VS_WAKERS; i++) if (vs_wakers[i] == s) vs_wakers[i] = NULL;
+}
+
 /* WndProc -> vs_wait event queue. One ring PER SURFACE: a shared ring let
    whichever window called vs_wait pop another window's events. */
 
@@ -912,6 +936,7 @@ void *vs_open(const char *title, int w, int h) {
 void vs_close(void *vs) {
     VSurf *s = vs;
     if (!s) return;
+    wakers_drop(s);
     if (s->hwnd) {
         SelectObject(s->memdc, s->bmp0);
         DeleteObject(s->bmp);
@@ -1591,6 +1616,9 @@ int vs_wait(void *vs) {
     VSurf *s = vs;
     if (!s->hwnd) return headless_wait(&s->in, &s->w, &s->h);
     while (s->evq_len == 0) {
+        /* a registered second window's event (vs_set_wakes_loop): return so
+           the loop drains it, before blocking and after each dispatch */
+        if (wakers_pending(s)) return VS_EV_TIMER;
         MSG msg;
         if (GetMessageW(&msg, NULL, 0, 0) <= 0) return VS_EV_CLOSE;
         TranslateMessage(&msg);
@@ -1615,6 +1643,7 @@ int vs_wait_timeout(void *vs, int ms) {
     if (!s->hwnd) return headless_wait(&s->in, &s->w, &s->h);
     for (;;) {
         if (s->evq_len) return q_pop(s);
+        if (wakers_pending(s)) return VS_EV_TIMER;
         /* MWMO_INPUTAVAILABLE: also wake for input already in the queue that
            a previous PeekMessage saw — plain MsgWaitForMultipleObjects only
            signals NEW input and can stall on already-queued messages */
@@ -1662,6 +1691,7 @@ int vs_wait_timeout_fds(void *vs, int ms, const int64_t *fds, int n) {
     VSurf *s = vs;
     if (!s->hwnd || n <= 0) return vs_wait_timeout(vs, ms);
     if (s->evq_len) return q_pop(s);
+    if (wakers_pending(s)) return VS_EV_TIMER;
     int fallback = ms < 0 || ms > 16 ? 16 : ms;
     HMODULE ws = GetModuleHandleW(L"ws2_32.dll");
     if (!ws) return vs_wait_timeout(vs, fallback);
@@ -1729,6 +1759,20 @@ int vs_events_pending(void *vs) { VSurf *s = vs; return s ? s->evq_len : 0; }
 
 /* Sockets, yes (vs_wait_timeout_fds above); anything else degrades per call. */
 int vs_can_wait_fds(void *vs) { VSurf *s = vs; return s && s->hwnd ? 1 : 0; }
+
+/* A window, not headless: its queued events end the other surfaces' waits
+   on this thread (see vs_wakers). 0 when the table is full, so the caller
+   falls back to polling rather than sleeping through the events. */
+int vs_set_wakes_loop(void *vs, int on) {
+    VSurf *s = vs;
+    if (!s || !s->hwnd) return 0;
+    wakers_drop(s);
+    if (!on) return 1;
+    for (int i = 0; i < VS_WAKERS; i++) {
+        if (!vs_wakers[i]) { vs_wakers[i] = s; return 1; }
+    }
+    return 0;
+}
 
 void *vs_native_display(void *vs) {
     (void)vs;
@@ -3851,6 +3895,11 @@ int vs_can_wait_fds(void *vs) {
     VSurf *s = vs;
     return (s && !s->fb_on && s->dpy) ? 1 : 0;
 }
+
+/* X11 needs none of it: each window is its own connection with its own fd
+   (vs_event_fd), which a loop waits on. fbdev and headless poll. 0 = not
+   done here: the caller uses the fd or a bounded poll instead. */
+int vs_set_wakes_loop(void *vs, int on) { (void)vs; (void)on; return 0; }
 
 int vs_scale_pct(void *vs) {
     VSurf *s = vs;

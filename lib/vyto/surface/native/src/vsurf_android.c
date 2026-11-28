@@ -670,6 +670,9 @@ int vs_wait_timeout_fds(void *s, int ms, const int64_t *fds, int n) {
 
 int vs_can_wait_fds(void *s) { (void)s; return 0; }
 
+/* One surface per app here: nothing else to wake the loop for. */
+int vs_set_wakes_loop(void *s, int on) { (void)s; (void)on; return 0; }
+
 /* Events already queued by the Java side, without touching the condvar. */
 int vs_events_pending(void *s) {
     (void)s;

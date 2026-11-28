@@ -401,6 +401,14 @@ int vs_wait_timeout_fds(void *s, int ms, const int64_t *fds, int n);
    indefinitely or must keep a timer ceiling. */
 int vs_can_wait_fds(void *s);
 
+/* Win32: events queued for this surface end the wait of any OTHER surface on
+   the thread (vs_wait, vs_wait_timeout, vs_wait_timeout_fds return
+   VS_EV_TIMER), so a second window's tap wakes the loop that drains it.
+   Returns 1 when done, 0 where the backend has no such need (X11 has a fd
+   per window) or no room, and the caller must use the fd or poll. on=0
+   undoes it; vs_close does too. */
+int vs_set_wakes_loop(void *s, int on);
+
 /* escape hatches: native handles for the "drop one layer" case */
 void *vs_native_display(void *s);
 unsigned long vs_native_window(void *s);

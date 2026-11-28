@@ -2444,6 +2444,8 @@ export const DRAG_SLOP: int = 4;
 // against the ~60 this replaces, and no poll source has ever promised better
 // than "once per turn of the loop".
 const POLL_IDLE_MS: int = 250;
+// poll_fds' mark for a source woken by its surface's events (add_surface_source)
+const POLL_WOKEN: int = -2;
 // The ceiling when every poll source drains its fd (add_poll_fd `drains`):
 // a sanity wake once a minute, not four times a second.
 const POLL_DRAIN_IDLE_MS: int = 60000;
@@ -2530,6 +2532,10 @@ export class Window {
     // add_poll_fd's `drains`), so the fd going quiet really means nothing is
     // waiting and the loop needs no periodic wake for it.
     poll_drains: bool[];
+    // Per source: the second surface it drains (add_surface_source), or null.
+    // A WOKEN one (poll_fds = POLL_WOKEN) needs no fd and no timed wake: its
+    // surface's events end this window's wait (Surface.set_wakes_loop).
+    poll_surfs: Surface[];
     // One-shot timers (after / cancel_after): id, due time on the surface's
     // clock (now_ms), and the callback. While any is pending the idle wait
     // times out at the earliest instead of blocking forever; with none it is
@@ -2564,6 +2570,7 @@ export class Window {
         this.poll_ids = [];
         this.poll_fds = [];
         this.poll_drains = [];
+        this.poll_surfs = [];
         this.poll_next_id = 1;
         this.timer_ids = [];
         this.timer_due = [];
@@ -2677,7 +2684,33 @@ export class Window {
         this.poll_ids.push(id);
         this.poll_fds.push(fd);
         this.poll_drains.push(drains && fd >= 0);
+        this.poll_surfs.push(null);
         return id;
+    }
+
+    // A second surface served by this window's loop — a customer screen, a
+    // kitchen monitor — whose input must arrive without polling it. `body`
+    // empties its queue (poll() until EV_NONE) and runs once per turn of the
+    // loop, as a poll source does; what wakes the loop for it is the backend's
+    // own: X11 waits on the surface's connection fd, Win32 has the surface's
+    // events end this window's wait (Surface.set_wakes_loop). Either way an
+    // idle loop with second windows still sleeps: no timed wake. Headless,
+    // fbdev and Android have neither, and it is polled like add_poll_source.
+    // remove_poll_source(id) undoes it; drop it before the surface goes.
+    fn add_surface_source(s: Surface, body: fn()): int {
+        let fd = s.eventFd();
+        if (fd >= 0) { return this.add_poll_fd(fd, body, true); }
+        if (!s.set_wakes_loop(true)) { return this.add_poll_fd(-1, body); }
+        let id = this.add_poll_fd(POLL_WOKEN, body);
+        this.poll_surfs[this.poll_surfs.len - 1] = s;
+        return id;
+    }
+
+    // The sources the loop has to poll or wait on: all but the woken ones.
+    fn polled_sources(): int {
+        let n = 0;
+        for (let f in this.poll_fds) { if (f != POLL_WOKEN) { n += 1; } }
+        return n;
     }
 
     // The descriptors of every registered source that has one. Rebuilt per wait
@@ -2695,8 +2728,11 @@ export class Window {
             if (this.poll_ids[i] == id) {
                 this.poll_ids.remove_at(i);
                 this.poll_cbs.remove_at(i);
-                this.poll_fds.remove_at(i);   // four arrays, one index
+                this.poll_fds.remove_at(i);   // five arrays, one index
                 this.poll_drains.remove_at(i);
+                let sf = this.poll_surfs[i];
+                if (sf != null) { sf.set_wakes_loop(false); }
+                this.poll_surfs.remove_at(i);
                 return;
             }
             i += 1;
@@ -3746,7 +3782,7 @@ export class Window {
                 if (rem < 1) { rem = 1; }
                 ev = this.surf.wait_timeout(rem);
                 last_ms = this.surf.now_ms();
-            } else if (this.poll_ids.len > 0) {
+            } else if (this.polled_sources() > 0) {
                 // Work is outstanding somewhere this window is not otherwise
                 // woken by — see add_poll_source. No tick and no repaint:
                 // nothing here is animating.
@@ -3767,9 +3803,11 @@ export class Window {
                     // every source drains its fd: nothing can be left waiting
                     // unseen, so sleep long (select needs a finite timeout)
                     let all_drain = true;
-                    for (let dr in this.poll_drains) { if (!dr) { all_drain = false; } }
+                    for (let i in 0..this.poll_drains.len) {
+                        if (!this.poll_drains[i] && this.poll_fds[i] != POLL_WOKEN) { all_drain = false; }
+                    }
                     if (all_drain) { ceil = POLL_DRAIN_IDLE_MS; }
-                    if (wfds.len < this.poll_ids.len) { ceil = 16; }
+                    if (wfds.len < this.polled_sources()) { ceil = 16; }
                     if (tw >= 0 && tw < ceil) { ceil = tw; }
                     if (ceil < 1) { ceil = 1; }
                     ev = this.surf.waitTimeoutFds(ceil, wfds);

@@ -9,6 +9,9 @@
 //     fullscreen) leaves the keyboard with the till: the first scan lands
 //   - a click on the second window reaches it but does not take the focus:
 //     keys typed afterwards still land in the till's field
+//   - that click wakes the till's loop by itself (Window.add_surface_source,
+//     Surface.set_wakes_loop): nothing polls the second window on a timer,
+//     so a click that did not end the till's wait would never be logged
 //
 // VYTO_KIOSK_LOG names a file the log is rewritten to on every line (stdout
 // to a file is block buffered, so a script would see nothing until exit).
@@ -49,8 +52,8 @@ class Chain {
     }
 }
 
-// Watches the second window's own queue on a slow timer: a click there
-// must still arrive (it is display-only, not dead).
+// Drains the second window's own queue when its events wake the till's
+// loop: a click there must still arrive (it is display-only, not dead).
 class Kiosk {
     win: weak Window;
     log: Log;
@@ -78,8 +81,9 @@ class Kiosk {
     }
     fn watch() {
         let self = this;
-        if (this.win == null) { return; }
-        this.win.after(100, () => { self.drain(); });
+        let w = this.win;
+        if (w == null) { return; }
+        w.add_surface_source(this.surf, () => { self.drain(); });
     }
     fn drain() {
         let ev = this.surf.poll();
@@ -90,14 +94,21 @@ class Kiosk {
             }
             ev = this.surf.poll();
         }
-        this.watch();
     }
+}
+
+// The till's scan field, without the caret blink: the blink is a timer that
+// wakes the loop twice a second and would drain the second window's tap
+// anyway, so a tap that failed to wake the loop by itself would go unseen.
+class ScanField extends TextField {
+    fn init(placeholder: string) { super.init(placeholder); }
+    override fn on_focus(): bool { return false; }
 }
 
 fn main() {
     let log = new Log(getenv("VYTO_KIOSK_LOG"));
     let win = new Window("Vyto Till", 480, 240);
-    let field = new TextField("scan here");
+    let field = new ScanField("scan here");
     field.onSubmit = (t) => log.add("till got: " + t);
     win.root = new Column([field, new Label("the till keeps the keyboard")]);
 

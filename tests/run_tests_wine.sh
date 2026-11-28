@@ -401,6 +401,9 @@ kiosk_check() {
     xdotool type --delay 80 "111" 2>/dev/null; sleep 0.3
     xdotool key Return 2>/dev/null; sleep 0.6
     xdotool mousemove $((kx + 300)) $((ky + 300)) click 1 2>/dev/null; sleep 0.6
+    # logged before any other input: the tap alone woke the till's loop
+    # (add_surface_source); the next key would wake it too and hide a miss
+    woke=no; grep -q '^kiosk click 1' "$tmp/kiosk.log" 2>/dev/null && woke=yes
     xdotool type --delay 80 "12345" 2>/dev/null; sleep 0.3
     xdotool key Return 2>/dev/null; sleep 0.6
     xdotool key --window "$T" alt+F4 2>/dev/null
@@ -420,6 +423,12 @@ kiosk_check() {
     else
         echo "FAIL wine_kiosk_no_activate (want: till got: 111, kiosk click 1, till got: 12345)"
         sed 's/^/  /' "$tmp/kiosk.got"
+        fail=$((fail + 1))
+    fi
+    if [ "$woke" = yes ]; then
+        echo "PASS wine_kiosk_tap_wakes"; pass=$((pass + 1))
+    else
+        echo "FAIL wine_kiosk_tap_wakes (the tap was not seen until the next key woke the loop)"
         fail=$((fail + 1))
     fi
     unset DISPLAY

@@ -311,6 +311,17 @@ already loaded). Never add `FD_CONNECT` to its mask: re-arming it on a
 connected socket fires at once and the loop spun at ~85k wakeups/s. The idle
 count is checked by `wine_channel_gui`.
 
+**A second `Surface` on one loop must be registered with
+`win.add_surface_source(s, drain)`.** On Win32 every window's messages come
+through one thread queue, but `vs_wait` returns only for its own surface, so a
+tap on a second window sat in that window's ring while the loop slept.
+`add_surface_source` uses the X11 connection fd, or on Win32
+`Surface.set_wakes_loop` (a 16-entry registry in `vsurf.c`; any registered
+surface's queued events end the others' waits with `VS_EV_TIMER`). It is
+opt-in because an undrained surface would end every wait and spin.
+`wine_kiosk_tap_wakes` checks it. Its demo field has no caret blink, because
+the blink's timer drains the queue anyway and hides a missed wake.
+
 **`Window.repaint()` does partial *drawing*, not just partial presenting.**
 `ui/core.vt:2111-2146` clips to the dirty rect and redraws only intersecting
 widgets, assuming everything outside is still in the backbuffer. Any renderer

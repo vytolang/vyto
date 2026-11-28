@@ -264,6 +264,7 @@ it:
 |---|---|
 | `win.add_poll_fd(fd, body)` | the work **is** a descriptor: a socket, a pipe, a worker's channel (`WorkerPool.workerFds()`). The loop sleeps on it, so an idle app stays asleep |
 | `win.add_poll_source(body)` | work that is not a descriptor: a flag another thread sets, a file's mtime. The loop wakes about every 16 ms while it is registered |
+| `win.add_surface_source(s, body)` | a second `Surface` on this loop (a customer screen, a kitchen monitor) whose input must arrive. `body` drains it (`poll()` until `EV_NONE`). Its own events wake the loop, so an idle app stays asleep: X11 waits on its connection, Win32 has them end the window's wait (`Surface.set_wakes_loop`). Headless, fbdev and Android poll |
 | `win.remove_poll_source(id)` | both return an id; remove the source when the work is done |
 | `win.after(ms, body)` | run `body` once, `ms` from now: a slideshow's next picture, a message that clears itself. Returns an id; re-arm from `body` to repeat |
 | `win.cancel_after(id)` | drop a timer that has not fired |
@@ -301,6 +302,18 @@ inside it.
 `add_poll_fd` sleeps on the descriptor where the backend can
 ([`canWaitFds`](#waiting)): X11, and Win32 for sockets. Elsewhere it falls
 back to the 16 ms poll, so it is always correct and sometimes cheaper.
+
+A second window needs `add_surface_source`, not a timer. On Win32 every
+window's messages arrive through one thread queue, but `wait()` returns only
+for its own window, so a tap on the second one was dispatched into that
+window's queue while the loop slept on. `Surface.set_wakes_loop(true)` makes
+that surface's queued events end the other surfaces' waits on the thread,
+with `EV_TIMER`, and the loop's next pass drains them. It is opt-in for a
+reason: a display-only surface whose events nobody drains would end every
+wait and spin the loop. `remove_poll_source` turns it off again, and so does
+closing the surface. `tests/win/kiosk_demo.vt` is the shape, and
+`run_tests_wine.sh` checks that the tap is seen before any other input could
+have woken the loop.
 
 For talking to a background service, `attachChannel(win, ch)` from
 `vyto/desktop/channel/gui` does this for a `vyto/desktop/channel` `Channel`,
