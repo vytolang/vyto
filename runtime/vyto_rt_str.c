@@ -250,6 +250,7 @@ int64_t vt_str_to_int(VtString *s, const char *file, int line) {
 static double str_to_float_core(const char *data, int64_t i, int64_t n,
                                 const char *file, int line) {
     while (i < n && str_is_space(data[i])) i++;
+    int64_t start = i;
     bool neg = false;
     if (i < n && (data[i] == '+' || data[i] == '-')) { neg = data[i] == '-'; i++; }
     bool any = false;
@@ -275,8 +276,30 @@ static double str_to_float_core(const char *data, int64_t i, int64_t n,
         for (int k = 0; k < exp; k++) p10 *= 10.0;
         v = eneg ? v / p10 : v * p10;
     }
+    int64_t end = i;
     while (i < n && str_is_space(data[i])) i++;
     if (i != n) vt_panic_c(file, line, "to_float: trailing characters");
+#ifndef VT_NO_LIBC
+    /* The loop above checks the syntax and is the parser on a freestanding
+       target. Its arithmetic is not correctly rounded, though: "-0.0025" came
+       out one step from the nearest double, so a value printed with its
+       fewest exact digits (vyto/util/json) did not read back as itself.
+       strtod is correctly rounded. Only LC_CTYPE is ever set, never
+       LC_NUMERIC, so its decimal point is always ".". The text it sees has
+       already passed the check, so it parses all of it. */
+    {
+        char small[64];
+        int64_t len = end - start;
+        char *buf = len < (int64_t)sizeof small ? small : (char *)malloc((size_t)len + 1);
+        if (buf) {
+            memcpy(buf, data + start, (size_t)len);
+            buf[len] = '\0';
+            v = strtod(buf, NULL);
+            if (buf != small) free(buf);
+            return v;
+        }
+    }
+#endif
     return neg ? -v : v;
 }
 
