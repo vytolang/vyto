@@ -6,6 +6,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* is_release(): vytoc adds -DVT_BUILD_RELEASE to every compile under
+   --release (runtime, modules and package shims alike). Code that must
+   behave differently in what ships, such as ignoring a test-only override,
+   asks is_release() instead of an environment variable. */
+#ifdef VT_BUILD_RELEASE
+#define VT_IS_RELEASE true
+#else
+#define VT_IS_RELEASE false
+#endif
+
 #ifdef VT_NO_LIBC
 /* Freestanding: no <string.h>. The runtime defines these (see vyto_rt.c);
    declare them here so header-inline helpers and emitted code can call them. */

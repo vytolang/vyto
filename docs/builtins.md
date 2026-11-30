@@ -90,6 +90,7 @@ to hold, use `vyto/mmap`.
 | Signature | Notes |
 |---|---|
 | `args(): string[]` | Command-line arguments, **excluding** the program name. Empty when there are none. Takes no arguments — `args(0)` is an error. |
+| `is_release(): bool` | `true` in a program built with `--release`, `false` otherwise. Decided by the C compile (`-DVT_BUILD_RELEASE`), so it costs nothing at run time and the false branch is dropped by the optimiser. Use it to keep test-only hooks out of what ships: an environment variable that points the program at a fake server, for example, can be honoured only when `!is_release()`. |
 
 `vyto/cli` parses these into flags, options and subcommands with a generated
 `--help`; it also has the non-panicking `parse_int`/`parse_float`/`parse_bool`
@@ -373,7 +374,7 @@ readfile(path: string): string      readlines(path: string): string[]
 listdir(path: string): string[]     isdir(path: string): bool
 writefile(path: string, data: string): bool
 appendfile(path: string, data: string): bool
-args(): string[]
+args(): string[]                    is_release(): bool
 byte_comp(a: string, alo: int, ahi: int, b: string, blo: int, bhi: int): int
 cthunk(f: fn(...): R): rawptr       cthunk_last(f: fn(...): R): rawptr
 

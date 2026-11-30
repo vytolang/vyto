@@ -168,6 +168,7 @@ typedef enum BuiltinKind {
     B_BYTE_COMP,    /* byte_comp(a, alo, ahi, b, blo, bhi): int — lexicographic, no alloc */
     B_STRBYTES,     /* strbytes(b, n): string — first n bytes of a byte[] (no strlen) */
     B_ARGS,         /* args(): string[] — command-line arguments (excl. program name) */
+    B_IS_RELEASE,   /* is_release(): bool — built with --release (VT_BUILD_RELEASE) */
     /* int methods */
     B_INT_ABS, B_INT_MIN, B_INT_MAX, B_INT_CLAMP, B_INT_SIGN, B_INT_POW, B_INT_GCD,
     B_INT_TO_FLOAT, B_INT_TO_STRING,

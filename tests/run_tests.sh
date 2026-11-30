@@ -1402,6 +1402,23 @@ else
 fi
 rm -rf tests/fixtures/.vyto-cache
 
+# --- is_release(): false in debug, true under --release ---
+# Apps use it to drop test-only overrides from what ships (SpeccalPOS's fake
+# M-Pesa and Digitax URLs), so a wrong answer in either mode is a hole or a
+# broken test suite. Both runs share one cache dir on purpose: the debug and
+# release objects must not be mistaken for each other.
+rm -rf tests/fixtures/.vyto-cache
+got_d=$(./vytoc run tests/fixtures/is_release.vt 2>&1)
+got_r=$(./vytoc run tests/fixtures/is_release.vt --release 2>&1)
+got_d2=$(./vytoc run tests/fixtures/is_release.vt 2>&1)
+if [ "$got_d" = "debug" ] && [ "$got_r" = "release" ] && [ "$got_d2" = "debug" ]; then
+    echo "PASS is_release_modes"
+else
+    echo "FAIL is_release_modes (debug: $got_d, release: $got_r, debug again: $got_d2)"
+    fail=1
+fi
+rm -rf tests/fixtures/.vyto-cache
+
 # --- command-line args: args() builtin sees what follows `--` ---
 got=$(./vytoc run tests/fixtures/args_echo.vt -- alpha beta 2>&1)
 if [ "$got" = "$(printf 'n=2\nalpha\nbeta')" ]; then

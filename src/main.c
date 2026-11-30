@@ -1658,6 +1658,9 @@ int main(int argc, char **argv) {
     if (shared) fsflags = arena_printf(&g_arena, "%s -fPIC", fsflags);
     if (no_float) fsflags = arena_printf(&g_arena, "%s -DVT_NO_FLOAT", fsflags);
     if (no_fs) fsflags = arena_printf(&g_arena, "%s -DVT_NO_FS", fsflags);
+    /* is_release() (runtime/vyto_rt.h): true in every object of a --release
+       build. Also keys the object caches, like the flags above. */
+    if (release) fsflags = arena_printf(&g_arena, "%s -DVT_BUILD_RELEASE", fsflags);
     /* The Windows 7 floor, stated once for every compile instead of per shim.
        The mingw headers otherwise default to an older target, and a shim that
        raised it on its own could call a Win8+ API that refuses to load on
@@ -2263,8 +2266,14 @@ int main(int argc, char **argv) {
         /* Relink when the link command itself changed, not only when an object
            was rebuilt. Without this a link-only change — --console, --release's
            strip, a new resource object, a different --cc — left the old exe in
-           place until --clean. */
-        const char *stamp = arena_printf(&g_arena, "%s/link%s.cmd", cache, osuf);
+           place until --clean.
+           The stamp belongs to the output file, not to the mode. Debug and
+           release link the same exe path, and a stamp per mode (link_dbg.cmd,
+           link_rel.cmd) let a debug run after a release build find its own
+           stamp unchanged, skip the link, and run the release exe: no overflow
+           checks, and is_release() answering true. */
+        const char *stamp = arena_printf(&g_arena, "%s/link-%016llx.cmd", cache,
+                                         (unsigned long long)fnv1a(exe, strlen(exe)));
         /* --sign is part of the stamp too, with the certificate's mtime: signing
            happens right after a link, so turning it on or off, or renewing the
            certificate, has to produce a fresh link to sign (or to leave

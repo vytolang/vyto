@@ -778,6 +778,11 @@ static char *emit_call(Em *em, Expr *e, bool *fresh) {
         case B_ARGS:
             *fresh = true;
             return arena_printf(&g_arena, "vt_args()");
+        case B_IS_RELEASE:
+            /* a macro, not a constant: one emitted .c serves both modes, and
+               the C compile line (-DVT_BUILD_RELEASE) says which it is */
+            *fresh = false;
+            return arena_printf(&g_arena, "VT_IS_RELEASE");
         case B_ISDIR:
             *fresh = false;
             return arena_printf(&g_arena, "vt_is_dir(%s)", ex_b(em, a[0]));

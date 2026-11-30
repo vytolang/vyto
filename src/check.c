@@ -1589,7 +1589,7 @@ static Type *check_call(Ctx *c, Expr *e, Type *expected) {
         if (e->arg_names) {
             static const char *positional_builtins[] = {
                 "print", "panic", "str", "cthunk", "cthunk_last", "readfile", "readlines",
-                "listdir", "isdir", "writefile", "appendfile", "bytes", "args",
+                "listdir", "isdir", "writefile", "appendfile", "bytes", "args", "is_release",
                 "byte_comp", NULL};
             for (int i = 0; positional_builtins[i]; i++)
                 if (n == intern(positional_builtins[i]))
@@ -1658,6 +1658,12 @@ static Type *check_call(Ctx *c, Expr *e, Type *expected) {
             Type *t = mk_type(TY_ARRAY);
             t->elem = ty_string();
             return e->type = t;
+        }
+        if (n == intern("is_release")) {
+            if (e->nargs != 0) fatal_at(e->loc, "is_release takes no arguments");
+            e->ref = REF_BUILTIN;
+            e->builtin = B_IS_RELEASE;
+            return e->type = ty_bool();
         }
         if (n == intern("isdir")) {
             if (e->nargs != 1) fatal_at(e->loc, "isdir takes 1 argument");
