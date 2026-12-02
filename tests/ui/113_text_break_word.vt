@@ -1,0 +1,84 @@
+// A word wider than its line (a URL, a path, a long code) wraps instead of
+// running out of the widget (break_word, 2026-12-02). Before, Text wrapped at
+// spaces only: a payments relay's confirmation URL in a form row was one
+// "word" and was cut off at the panel's edge.
+//
+// What has to hold: every piece fits, the pieces put back together are the
+// word exactly (nothing added, nothing lost), no space is put inside the
+// word, breaks prefer the characters a URL reads in (/ . ? & -), a UTF-8
+// character is never split, and a line narrower than one character still
+// makes progress.
+import { Window, Text, Column, break_word } from "vyto/ui";
+
+fn all_fit(win: Window, pieces: string[], w: float): bool {
+    for (let p in pieces) {
+        if (win.painter.text_width(p) > w && p.len > 1) { return false; }
+    }
+    return true;
+}
+
+fn is_soft(c: int): bool { return c == 47 || c == 46 || c == 63 || c == 38 || c == 45; }
+
+fn no_split_utf8(pieces: string[]): bool {
+    for (let p in pieces) {
+        if (p.len > 0 && (p[0] & 0xC0) == 0x80) { return false; }
+    }
+    return true;
+}
+
+fn main() {
+    let win = new Window("BreakWord", 300, 400);
+    let url = "https://pos-server.speccal.co.ke/api/v1/lnmo/9f3c2a71b8e44d05a6c1/confirm";
+    let t_url = new Text(url);
+    let t_mixed = new Text("Give Safaricom " + url + " today");
+    let t_two = new Text(url + " " + url).lines(2);
+    win.root = new Column([t_url, t_mixed, t_two]);
+    win.run();
+
+    let p = win.painter;
+    let pieces = break_word(p, url, 120.0);
+    print("pieces>1=" + (pieces.len > 1));
+    print("rejoined=" + (pieces.join("") == url));
+    print("all_fit=" + all_fit(win, pieces, 120.0));
+    // every piece but the last ends where a URL reads, unless it had no such
+    // place in it (a long hex id is cut where the line ends)
+    let soft = true;
+    let hard = 0;
+    for (let i in 0..(pieces.len - 1)) {
+        let pc = pieces[i];
+        if (!is_soft(pc[pc.len - 1] as int)) {
+            hard += 1;
+            for (let j in 0..pc.len) { if (is_soft(pc[j] as int)) { soft = false; } }
+        }
+    }
+    print("soft_breaks=" + soft + " hard_cut_somewhere=" + (hard > 0));
+    print("short_word_untouched=" + (break_word(p, "abc", 120.0).join("|") == "abc"));
+
+    // in a Text: the lines are the URL, in order, with no space put inside it
+    let shown = t_url.display_text();
+    print("url_lines>1=" + (t_url.cached_count > 1));
+    print("url_rejoined=" + (shown.replace("\n", "") == url));
+    print("url_no_space=" + !shown.contains(" "));
+    let w = t_url.bounds.w;
+    let fits = true;
+    for (let line in shown.split("\n")) { if (p.text_width(line) > w) { fits = false; } }
+    print("url_lines_fit=" + fits);
+
+    // words round it still wrap at spaces, and the URL is still whole
+    let mixed = t_mixed.display_text();
+    print("mixed_starts=" + mixed.starts_with("Give Safaricom"));
+    print("mixed_url_whole=" + mixed.replace("\n", "").contains(url));
+    print("mixed_ends=" + mixed.ends_with("today"));
+
+    // a cap still caps, with the ellipsis
+    print("capped=" + t_two.cached_count + " elided=" + t_two.display_text().ends_with("…"));
+
+    // UTF-8: a two-byte character is never cut in half
+    let accents = "ñññññññññññññññññññññññññññññññññññññññññññññññññññññññññññ";
+    let ap = break_word(p, accents, 40.0);
+    print("utf8_rejoined=" + (ap.join("") == accents) + " utf8_whole=" + no_split_utf8(ap));
+
+    // narrower than any character: one character a piece, and it ends
+    let tiny = break_word(p, "abcdef", 1.0);
+    print("tiny=" + tiny.join("|"));
+}

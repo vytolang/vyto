@@ -53,6 +53,40 @@ export fn elide(s: Painter, text: string, max_w: float): string {
     return lines[0];
 }
 
+// A word wider than the line, cut into pieces that each fit `max_w`: just
+// after the last "/", "?", "&", "-" or "." that fits when there is one, so a
+// URL or a path breaks where it reads; else after the last character that
+// fits. Never inside a UTF-8 sequence, and at least one character a piece,
+// so a line too narrow for even that still makes progress.
+export fn break_word(s: Painter, w: string, max_w: float): string[] {
+    let out: string[] = [];
+    let rest = w;
+    while (rest.len > 0 && s.text_width(rest) > max_w) {
+        let fit = 0;     // bytes of the longest prefix that fits
+        let soft = 0;    // ...of the longest that also ends after a break character
+        let i = 0;
+        while (i < rest.len) {
+            let j = i + 1;
+            while (j < rest.len && (rest[j] & 0xC0) == 0x80) { j = j + 1; }
+            if (s.text_width(rest.slice(0, j)) > max_w) { break; }
+            fit = j;
+            let c = rest[i] as int;
+            if (c == 47 || c == 63 || c == 38 || c == 45 || c == 46) { soft = j; }
+            i = j;
+        }
+        if (fit == 0) {
+            fit = 1;
+            while (fit < rest.len && (rest[fit] & 0xC0) == 0x80) { fit = fit + 1; }
+        }
+        let cut = fit;
+        if (soft > 0 && soft < rest.len) { cut = soft; }
+        out.push(rest.slice(0, cut));
+        rest = rest.slice(cut, rest.len);
+    }
+    if (rest.len > 0) { out.push(rest); }
+    return out;
+}
+
 // --------------------------------------------------------------- Text / Paragraph
 
 // Read-only, word-wrapped, multi-line text. The first widget whose height
@@ -179,23 +213,34 @@ export class Text extends Widget {
         }
         let words = split_words(this.text);
         let line = "";
-        for (let w in words) {
-            let trial = "";
-            if (line.len == 0) { trial = w; } else { trial = line + " " + w; }
-            if (s.text_width(trial) > max_w && line.len > 0) {
-                this.cached_lines.push(line);
-                line = w;
-                // Past the budget: the line just pushed is the last one, and
-                // the rest of the text is not laid out at all. Stopping here
-                // rather than wrapping everything and trimming is what keeps a
-                // 2-line summary of a long comment O(2 lines).
-                if (this.max_lines > 0 && this.cached_lines.len >= this.max_lines) {
-                    line = "";
-                    break;
+        let stop = false;
+        for (let w0 in words) {
+            // a word wider than the line (a URL, a path, a code) is cut into
+            // pieces that fit; each piece after the first starts a line, so
+            // no space is ever put inside the word
+            let pieces = [w0];
+            if (s.text_width(w0) > max_w) { pieces = break_word(s, w0, max_w); }
+            for (let k in 0..pieces.len) {
+                let w = pieces[k];
+                let trial = "";
+                if (line.len == 0) { trial = w; } else { trial = line + " " + w; }
+                if ((k > 0 || s.text_width(trial) > max_w) && line.len > 0) {
+                    this.cached_lines.push(line);
+                    line = w;
+                    // Past the budget: the line just pushed is the last one, and
+                    // the rest of the text is not laid out at all. Stopping here
+                    // rather than wrapping everything and trimming is what keeps a
+                    // 2-line summary of a long comment O(2 lines).
+                    if (this.max_lines > 0 && this.cached_lines.len >= this.max_lines) {
+                        line = "";
+                        stop = true;
+                        break;
+                    }
+                } else {
+                    line = trial;
                 }
-            } else {
-                line = trial;
             }
+            if (stop) { break; }
         }
         if (line.len > 0 && (this.max_lines <= 0 || this.cached_lines.len < this.max_lines)) {
             this.cached_lines.push(line);
