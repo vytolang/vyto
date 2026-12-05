@@ -2298,10 +2298,25 @@ int main(int argc, char **argv) {
     }
     /* ship prebuilt libraries next to the executable */
     const char *exedir = dir_of(exe);
+    /* Never rewrite a shipped library in place. A program already running
+       from exedir has it mmap'd, and `cp` onto the existing file truncates
+       that inode: the running program takes SIGBUS, or executes a half-written
+       page, the moment it touches code it had not paged in yet. A rebuild
+       while the app is open — the POS suite, a no-op `make` — crashed it at
+       random (2026-12-05). So: leave an identical copy alone, and otherwise
+       copy beside it and rename over, which gives a new inode and leaves the
+       running program its old one. */
     for (int i = 0; i < ncopy; i++) {
         if (strcmp(dir_of(copy_libs[i]), exedir) == 0) continue;
-        char *cl = arena_printf(&g_arena, "cp -p %s %s/", copy_libs[i], exedir);
-        if (run_cmd(cl, verbose) != 0) fatal("cannot copy %s next to the executable", copy_libs[i]);
+        const char *dst = arena_printf(&g_arena, "%s/%s", exedir, base_of(copy_libs[i]));
+        struct stat ss, ds;
+        if (stat(copy_libs[i], &ss) == 0 && stat(dst, &ds) == 0 &&
+            ss.st_size == ds.st_size && ss.st_mtime == ds.st_mtime)
+            continue;   /* cp -p kept the mtime: this is the copy we made */
+        const char *tmp = arena_printf(&g_arena, "%s/.%s.vytotmp", exedir, base_of(copy_libs[i]));
+        char *cl = arena_printf(&g_arena, "cp -p %s %s", sh_quote(copy_libs[i]), sh_quote(tmp));
+        if (run_cmd(cl, verbose) != 0) { unlink(tmp); fatal("cannot copy %s next to the executable", copy_libs[i]); }
+        if (rename(tmp, dst) != 0) { unlink(tmp); fatal("cannot copy %s next to the executable", copy_libs[i]); }
     }
     /* The exe plus every DLL it ships: what --audit checks and --sign signs. */
     const char *shipped[65];
