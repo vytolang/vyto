@@ -7,7 +7,7 @@ tray balloon on Windows (shown as a toast from Windows 10 on).
 import { notify, notify_app, notify_replace, notify_close, notify_quiet,
          NOTIFY_INFO, NOTIFY_WARNING } from "vyto/desktop/notify";
 
-notify_app("SpeccalPOS");                // once, before the first notice
+notify_app("My App");                    // once, before the first notice
 notify_quiet(true);                      // the app plays its own alert sounds
 
 let id = notify("Printer offline", "Receipts are queued until it is back", NOTIFY_WARNING);
