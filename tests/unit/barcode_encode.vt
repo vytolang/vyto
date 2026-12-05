@@ -1,0 +1,212 @@
+// tests/unit/barcode_encode.vt — vyto/media/barcode.
+//
+// Three kinds of check:
+//
+//  1. STRUCTURE of the tables, as the standards define them: every Code 128
+//     symbol is 11 modules (the stop 13), its bars add up to an even width,
+//     and all 107 are different; EAN-13's R and G sets, written out here in
+//     full, are exactly what the encoder derives from L (R = L inverted,
+//     G = R reversed).
+//  2. KNOWN ANSWERS: published check digits (an ISBN, GS1's own example),
+//     and Code 128 checksums worked by the standard's formula.
+//  3. A READ-BACK of every symbol through a decoder written here from those
+//     rules: EAN-13 by its parity pattern, Code 128 by its widths, its sets
+//     and its checksum.
+//
+// What none proves is that a REAL scanner reads the printed bars: print one
+// and scan it (done 2026-12-05 with a phone scanner, EAN-13 and Code 128).
+import { suite } from "vyto/dev/test";
+import { exitWith } from "vyto/dev/test/exit";
+import { ean13_check, ean13_valid, ean13_full, ean13_modules, code128_values, code128_modules,
+         code128_pattern, bar_runs, C128_START_B, C128_START_C, C128_CODE_B, C128_CODE_C, C128_STOP } from "vyto/media/barcode";
+
+fn ean_r(): string[] {
+    return ["1110010", "1100110", "1101100", "1000010", "1011100", "1001110", "1010000", "1000100", "1001000", "1110100"];
+}
+fn ean_g(): string[] {
+    return ["0100111", "0110011", "0011011", "0100001", "0011101", "0111001", "0000101", "0010001", "0001001", "0010111"];
+}
+fn ean_l(): string[] {
+    return ["0001101", "0011001", "0010011", "0111101", "0100011", "0110001", "0101111", "0111011", "0110111", "0001011"];
+}
+fn ean_par(): string[] {
+    return ["LLLLLL", "LLGLGG", "LLGGLG", "LLGGGL", "LGLLGG", "LGGLLG", "LGGGLL", "LGLGLG", "LGLGGL", "LGGLGL"];
+}
+
+fn bits(m: bool[], at: int, n: int): string {
+    let out = "";
+    for (let i in at..(at + n)) { if (m[i]) { out = out + "1"; } else { out = out + "0"; } }
+    return out;
+}
+
+fn index_of(xs: string[], x: string): int {
+    for (let i in 0..xs.len) { if (xs[i] == x) { return i; } }
+    return -1;
+}
+
+// An EAN-13 symbol back to its 13 digits; "" when it does not read.
+fn ean_read(m: bool[]): string {
+    if (m.len != 95 || bits(m, 0, 3) != "101" || bits(m, 45, 5) != "01010" || bits(m, 92, 3) != "101") { return ""; }
+    let out = "";
+    let par = "";
+    for (let k in 0..6) {
+        let b = bits(m, 3 + k * 7, 7);
+        let d = index_of(ean_l(), b);
+        if (d >= 0) { par = par + "L"; } else {
+            d = index_of(ean_g(), b);
+            if (d < 0) { return ""; }
+            par = par + "G";
+        }
+        out = out + `{d}`;
+    }
+    for (let k in 0..6) {
+        let d = index_of(ean_r(), bits(m, 50 + k * 7, 7));
+        if (d < 0) { return ""; }
+        out = out + `{d}`;
+    }
+    let first = index_of(ean_par(), par);
+    if (first < 0) { return ""; }
+    return `{first}` + out;
+}
+
+// A Code 128 symbol back to its text; "!" + why when it does not read.
+fn c128_read(m: bool[]): string {
+    // widths, bar first
+    let ws: int[] = [];
+    let i = 0;
+    while (i < m.len) {
+        let v = m[i];
+        let n = 0;
+        while (i < m.len && m[i] == v) { n += 1; i += 1; }
+        ws.push(n);
+    }
+    let vals: int[] = [];
+    let k = 0;
+    while (k + 6 <= ws.len) {
+        let p = "";
+        let n = 6;
+        if (ws.len - k == 7) { n = 7; }
+        for (let j in k..(k + n)) { p = p + `{ws[j]}`; }
+        let v = -1;
+        for (let x in 0..107) { if (code128_pattern(x) == p) { v = x; } }
+        if (v < 0) { return "!unknown symbol " + p; }
+        vals.push(v);
+        k += n;
+    }
+    if (vals.len < 3 || vals[vals.len - 1] != C128_STOP) { return "!no stop"; }
+    let sum = vals[0];
+    for (let j in 1..(vals.len - 2)) { sum += vals[j] * j; }
+    if (sum % 103 != vals[vals.len - 2]) { return "!bad checksum"; }
+    let c = vals[0] == C128_START_C;
+    if (!c && vals[0] != C128_START_B) { return "!bad start"; }
+    let out = "";
+    for (let j in 1..(vals.len - 2)) {
+        let v = vals[j];
+        if (c) {
+            if (v == C128_CODE_B) { c = false; continue; }
+            if (v > 99) { return "!bad C value"; }
+            if (v < 10) { out = out + "0"; }
+            out = out + `{v}`;
+        } else {
+            if (v == C128_CODE_C) { c = true; continue; }
+            if (v > 94) { return "!bad B value"; }
+            let b = bytes(1);
+            b[0] = (v + 32) as byte;
+            out = out + str_of(b);
+        }
+    }
+    return out;
+}
+
+fn str_of(b: byte[]): string {
+    let out = "";
+    for (let x in b) {
+        let digits = "0123456789";
+        let ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+        let v = (x as int) - 32;
+        out = out + ascii.slice(v, v + 1);
+    }
+    return out;
+}
+
+fn main() {
+    let t = suite("barcode_encode");
+
+    t.section("Code 128 table structure");
+    let good = true;
+    let why = "";
+    for (let v in 0..107) {
+        let p = code128_pattern(v);
+        let sum = 0;
+        let bars = 0;
+        for (let j in 0..p.len) {
+            let w = (p[j] as int) - 48;
+            sum += w;
+            if (j % 2 == 0) { bars += w; }
+        }
+        let want = 11;
+        if (v == C128_STOP) { want = 13; }
+        if (sum != want) { good = false; why = `{v} is {sum} modules`; }
+        if (bars % 2 != 0) { good = false; why = `{v}'s bars are odd`; }
+        for (let u in 0..v) { if (code128_pattern(u) == p) { good = false; why = `{u} and {v} are the same`; } }
+    }
+    t.ok("c128_table_structure " + why, good);
+    t.eq("c128_out_of_range", code128_pattern(107), "");
+
+    t.section("EAN-13 tables and check digits");
+    let derived = true;
+    for (let d in 0..10) {
+        let m = ean13_modules(`0000000{d}0000`);
+        // the right half's first digit is the 7th of 12 + check: read its R code
+        if (m.len == 95) {
+            let r = bits(m, 50, 7);
+            if (r != ean_r()[d]) { derived = false; }
+        }
+    }
+    t.ok("ean_r_matches_written_table", derived);
+    t.eqInt("check_isbn_9780306406157", ean13_check("978030640615"), 7);
+    t.eqInt("check_gs1_5901234123457", ean13_check("590123412345"), 7);
+    t.eqInt("check_4006381333931", ean13_check("400638133393"), 1);
+    t.eqInt("check_not_12_digits", ean13_check("12345"), -1);
+    t.ok("valid", ean13_valid("4006381333931"));
+    t.ok("wrong check refused", !ean13_valid("4006381333932"));
+    t.eq("full_from_12", ean13_full("590123412345"), "5901234123457");
+    t.eq("full_wrong_check", ean13_full("5901234123450"), "");
+    t.eqInt("modules_wrong_check", ean13_modules("5901234123450").len, 0);
+
+    t.section("EAN-13 read-back, every first digit");
+    let reads = true;
+    let bad = "";
+    for (let d in 0..10) {
+        let body = `{d}12345678901`.slice(0, 12);
+        let full = ean13_full(body);
+        let back = ean_read(ean13_modules(body));
+        if (back != full) { reads = false; bad = full + " read " + back; }
+    }
+    t.ok("ean_reads_back " + bad, reads);
+    // the G set, by a code whose first digit makes the left half use it
+    let g = ean13_modules("590123412345");
+    t.eq("ean_g_digit", bits(g, 3 + 7, 7), ean_g()[0]);
+
+    t.section("Code 128 known checksums and sets");
+    // PJJ123C: Start B, P J J 1 2 3 C (a digit run of 3 stays in B)
+    t.eqIntArr("pjj123c", code128_values("PJJ123C"), [C128_START_B, 48, 42, 42, 17, 18, 19, 35, 55]);
+    // all digits, even: Start C, pairs; (105 + 12 + 68 + 168 + 312) % 103 = 47
+    t.eqIntArr("12345678", code128_values("12345678"), [C128_START_C, 12, 34, 56, 78, 47]);
+    // text then a run of 4: B, then Code C for the pairs
+    let a = code128_values("A1234");
+    t.eqIntArr("a1234", a, [C128_START_B, 33, C128_CODE_C, 12, 34, (104 + 33 + 99 * 2 + 12 * 3 + 34 * 4) % 103]);
+    t.eqInt("not ascii", code128_values("café").len, 0);
+    t.eqInt("empty", code128_values("").len, 0);
+
+    t.section("Code 128 read-back");
+    for (let s in ["PJJ123C", "12345678", "A1234", "1234567", "SKU-0042", "x", "007", "AB 12 cd/EF?", "99999"]) {
+        t.eq("c128_reads_" + s, c128_read(code128_modules(s)), s);
+    }
+
+    t.section("bar runs");
+    t.eqIntArr("runs", bar_runs([true, true, false, true, false, false, true]), [0, 2, 3, 1, 6, 1]);
+    t.eqInt("ean_95_modules", ean13_modules("4006381333931").len, 95);
+
+    exitWith(t.done());
+}

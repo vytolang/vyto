@@ -1,0 +1,256 @@
+// vyto/media/barcode — linear (1-D) barcodes as modules, pure Vyto.
+//
+//     let m = ean13_modules("4006381333931");   // [] when not a valid EAN-13
+//     let c = code128_modules("SKU-0042");       // [] past printable ASCII
+//     for (let i in 0..m.len) { if (m[i]) { /* a bar one module wide at i */ } }
+//
+// What it does: EAN-13 (with its check digit worked out from 12 digits, or
+// checked on 13) and Code 128 (set B for text, set C for runs of digits,
+// which halves their width). That is what a shelf label, a price tag or a
+// stock sticker needs. UPC-A is EAN-13 with a leading 0.
+//
+// What it gives you is the modules, nothing else: one bool per module, true =
+// bar, no quiet zone. Leave 10 modules of space each side when you draw it
+// (EAN-13 wants 11 on the left, 7 on the right; 10 + 10 covers Code 128).
+// Drawing is the caller's business — a Painter fills rects, a PDF fills
+// boxes, a printer has its own barcode commands — so this package imports
+// nothing and stays freestanding-safe. bar_runs() turns the modules into
+// (start, width) pairs, one per bar, which is what every drawing wants.
+//
+// Testing: tests/unit/barcode_encode.vt checks the tables against the
+// standards' own structure (every Code 128 symbol 11 modules, bars even,
+// all 107 distinct; EAN-13's R and G sets derived from L the way the
+// standard defines them), published check digits, and a read-back of every
+// symbol through a decoder written from those rules. Whether a REAL scanner
+// accepts the printed result is judged outside: print one and scan it.
+
+// ---- EAN-13 ----------------------------------------------------------------
+//
+// Only the L (odd parity) set is written out. R is L with every module
+// inverted, and G is R reversed: the standard's own definition, so a mistyped
+// R or G row cannot happen.
+
+fn ean_l(): string[] {
+    return ["0001101", "0011001", "0010011", "0111101", "0100011",
+            "0110001", "0101111", "0111011", "0110111", "0001011"];
+}
+
+// For the first digit: which of the six left digits use G (1) rather than L (0).
+fn ean_parity(): string[] {
+    return ["000000", "001011", "001101", "001110", "010011",
+            "011001", "011100", "010101", "010110", "011010"];
+}
+
+fn is_digits(s: string): bool {
+    if (s.len == 0) { return false; }
+    for (let i in 0..s.len) {
+        let c = s[i] as int;
+        if (c < 48 || c > 57) { return false; }
+    }
+    return true;
+}
+
+fn digit(s: string, i: int): int { return (s[i] as int) - 48; }
+
+// The check digit for 12 digits; -1 when it is not 12 digits.
+export fn ean13_check(d12: string): int {
+    if (d12.len != 12 || !is_digits(d12)) { return -1; }
+    let sum = 0;
+    for (let i in 0..12) {
+        let d = digit(d12, i);
+        if (i % 2 == 1) { sum += d * 3; } else { sum += d; }
+    }
+    return (10 - sum % 10) % 10;
+}
+
+// 13 digits with the right check digit.
+export fn ean13_valid(code: string): bool {
+    if (code.len != 13 || !is_digits(code)) { return false; }
+    return ean13_check(code.slice(0, 12)) == digit(code, 12);
+}
+
+// The full 13 digits for a code: 13 kept as they are, 12 with the check digit
+// added; "" for anything else, or 13 with a wrong check digit.
+export fn ean13_full(code: string): string {
+    if (code.len == 12) {
+        let c = ean13_check(code);
+        if (c < 0) { return ""; }
+        return code + `{c}`;
+    }
+    if (ean13_valid(code)) { return code; }
+    return "";
+}
+
+fn push_bits(out: bool[], bits: string) {
+    for (let i in 0..bits.len) { out.push((bits[i] as int) == 49); }
+}
+
+fn invert(bits: string): string {
+    let out = "";
+    for (let i in 0..bits.len) {
+        if ((bits[i] as int) == 49) { out = out + "0"; } else { out = out + "1"; }
+    }
+    return out;
+}
+
+fn reverse(bits: string): string {
+    let out = "";
+    let i = bits.len;
+    while (i > 0) {
+        i -= 1;
+        out = out + bits.slice(i, i + 1);
+    }
+    return out;
+}
+
+// The 95 modules of an EAN-13 symbol (guards included, quiet zone not);
+// [] when ean13_full gives nothing.
+export fn ean13_modules(code: string): bool[] {
+    let full = ean13_full(code);
+    let out: bool[] = [];
+    if (full == "") { return out; }
+    let l = ean_l();
+    let par = ean_parity()[digit(full, 0)];
+    push_bits(out, "101");
+    for (let i in 1..7) {
+        let d = digit(full, i);
+        if ((par[i - 1] as int) == 49) { push_bits(out, reverse(invert(l[d]))); }
+        else { push_bits(out, l[d]); }
+    }
+    push_bits(out, "01010");
+    for (let i in 7..13) { push_bits(out, invert(l[digit(full, i)])); }
+    push_bits(out, "101");
+    return out;
+}
+
+// ---- Code 128 --------------------------------------------------------------
+//
+// Each symbol is six widths (bar, space, bar, space, bar, space), 11 modules
+// in all; the stop symbol has a seventh, a final bar. Values 0-102 are data,
+// 103-105 are Start A/B/C, 106 is Stop.
+
+fn c128_widths(): string[] {
+    return ["212222", "222122", "222221", "121223", "121322", "131222", "122213", "122312", "132212", "221213",
+            "221312", "231212", "112232", "122132", "122231", "113222", "123122", "123221", "223211", "221132",
+            "221231", "213212", "223112", "312131", "311222", "321122", "321221", "312212", "322112", "322211",
+            "212123", "212321", "232121", "111323", "131123", "131321", "112313", "132113", "132311", "211313",
+            "231113", "231311", "112133", "112331", "132131", "113123", "113321", "133121", "313121", "211331",
+            "231131", "213113", "213311", "213131", "311123", "311321", "331121", "312113", "312311", "332111",
+            "314111", "221411", "431111", "111224", "111422", "121124", "121421", "141122", "141221", "112214",
+            "112412", "122114", "122411", "142112", "142211", "241211", "221114", "413111", "241112", "134111",
+            "111242", "121142", "121241", "114212", "124112", "124211", "411212", "421112", "421211", "212141",
+            "214121", "412121", "111143", "111341", "131141", "114113", "114311", "411113", "411311", "113141",
+            "114131", "311141", "411131", "211412", "211214", "211232", "2331112"];
+}
+
+export const C128_START_B: int = 104;
+export const C128_START_C: int = 105;
+export const C128_CODE_B: int = 100;   // in set C: switch to set B
+export const C128_CODE_C: int = 99;    // in set B: switch to set C
+export const C128_STOP: int = 106;
+
+// The widths of one Code 128 symbol (0-106), for tests and other drawers.
+export fn code128_pattern(v: int): string {
+    let t = c128_widths();
+    if (v < 0 || v >= t.len) { return ""; }
+    return t[v];
+}
+
+// A run of digits starting at i, how long.
+fn digit_run(s: string, i: int): int {
+    let n = 0;
+    while (i + n < s.len) {
+        let c = s[i + n] as int;
+        if (c < 48 || c > 57) { break; }
+        n += 1;
+    }
+    return n;
+}
+
+// The symbol values for `text`, start and check symbol included, stop not;
+// [] when a character is outside printable ASCII (32-126). Set C for runs of
+// 4 or more digits (an even number of them; an odd one leaves its first
+// digit to set B), set B for the rest. A text that is all digits, an even
+// number of them, starts in C.
+export fn code128_values(text: string): int[] {
+    let out: int[] = [];
+    if (text.len == 0) { return out; }
+    for (let i in 0..text.len) {
+        let c = text[i] as int;
+        if (c < 32 || c > 126) { return []; }
+    }
+    let i = 0;
+    let set_c = false;
+    let lead = digit_run(text, 0);
+    if (lead >= 4 || (lead == text.len && lead % 2 == 0 && lead >= 2)) {
+        // an odd run in C would strand a digit: it goes to B first
+        if (lead % 2 == 1) { out.push(C128_START_B); }
+        else { out.push(C128_START_C); set_c = true; }
+    } else {
+        out.push(C128_START_B);
+    }
+    while (i < text.len) {
+        let run = digit_run(text, i);
+        if (set_c) {
+            if (run >= 2) {
+                out.push(digit(text, i) * 10 + digit(text, i + 1));
+                i += 2;
+                continue;
+            }
+            out.push(C128_CODE_B);
+            set_c = false;
+            continue;
+        }
+        // in set B: a long enough even part of a digit run goes to C
+        if (run >= 4) {
+            if (run % 2 == 1) {
+                out.push((text[i] as int) - 32);
+                i += 1;
+                continue;
+            }
+            out.push(C128_CODE_C);
+            set_c = true;
+            continue;
+        }
+        out.push((text[i] as int) - 32);
+        i += 1;
+    }
+    let sum = out[0];
+    for (let k in 1..out.len) { sum += out[k] * k; }
+    out.push(sum % 103);
+    return out;
+}
+
+// The modules of a Code 128 symbol (stop included, quiet zone not); [] when
+// code128_values refuses the text.
+export fn code128_modules(text: string): bool[] {
+    let vals = code128_values(text);
+    let out: bool[] = [];
+    if (vals.len == 0) { return out; }
+    vals.push(C128_STOP);
+    let t = c128_widths();
+    for (let v in vals) {
+        let w = t[v];
+        for (let k in 0..w.len) {
+            let bar = k % 2 == 0;
+            for (let n in 0..((w[k] as int) - 48)) { out.push(bar); }
+        }
+    }
+    return out;
+}
+
+// ---- drawing help ------------------------------------------------------------
+
+// The bars as (start, width) pairs in modules, flattened: [s0, w0, s1, w1, ...].
+export fn bar_runs(m: bool[]): int[] {
+    let out: int[] = [];
+    let i = 0;
+    while (i < m.len) {
+        if (!m[i]) { i += 1; continue; }
+        let s = i;
+        while (i < m.len && m[i]) { i += 1; }
+        out.push(s);
+        out.push(i - s);
+    }
+    return out;
+}
