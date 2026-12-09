@@ -251,6 +251,24 @@ int vsock_local_port(int fd) {
     return ntohs(a.sin_port);
 }
 
+/* The peer's numeric address into buf ("192.168.8.21", "fe80::1"): its
+   length, or -1. An IPv4 peer on a dual-stack socket arrives as
+   ::ffff:a.b.c.d and is given back as a.b.c.d. */
+int vsock_peer_addr(int fd, char *buf, int cap) {
+    struct sockaddr_storage a;
+    vs_socklen_t l = sizeof a;
+    char host[NI_MAXHOST];
+    if (cap <= 0) return -1;
+    if (getpeername(VS_FD(fd), (struct sockaddr *)&a, &l) != 0) return -1;
+    if (getnameinfo((struct sockaddr *)&a, l, host, sizeof host, NULL, 0, NI_NUMERICHOST) != 0) return -1;
+    const char *h = host;
+    if (strncmp(h, "::ffff:", 7) == 0 && strchr(h + 7, '.') != NULL) h += 7;
+    size_t n = strlen(h);
+    if ((int)n >= cap) return -1;
+    memcpy(buf, h, n + 1);
+    return (int)n;
+}
+
 int64_t vsock_send(int fd, const char *buf, int64_t n) {
     return (int64_t)send(VS_FD(fd), buf, (vs_iolen_t)n, MSG_NOSIGNAL);
 }

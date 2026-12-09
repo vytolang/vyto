@@ -39,7 +39,7 @@
 // accepted socket is what bounds it.
 
 import { Socket, PollSet, POLL_READ, POLL_WRITE,
-         socket_listen_on, socket_listen_reuseport } from "vyto/net/socket";
+         socket_listen_on, socket_listen_reuseport, socket_peer_addr } from "vyto/net/socket";
 import { is_alnum, is_digit, is_upper, CHAR_AMP, CHAR_BACKTICK, CHAR_BANG,
          CHAR_CARET, CHAR_CASE_SHIFT, CHAR_COLON, CHAR_CR, CHAR_DEL,
          CHAR_DOLLAR, CHAR_DOT, CHAR_HASH, CHAR_LF, CHAR_MINUS, CHAR_PERCENT,
@@ -1050,8 +1050,13 @@ export class ServerRequest {
     param_names: string[];
     param_vals: string[];
 
+    // The connection's descriptor, for peer(). Looked up only when asked:
+    // most handlers never want it, and getpeername is a system call.
+    peer_fd: int;
+
     fn init(raw: byte[]) {
         this.raw = raw;
+        this.peer_fd = -1;
         this.method_off = -1; this.method_len = 0;
         this.path_off = -1;   this.path_len = 0;
         this.query_off = -1;  this.query_len = 0;
@@ -1070,6 +1075,13 @@ export class ServerRequest {
     }
 
     fn method(): string { return slice_str(this.raw, this.method_off, this.method_len); }
+
+    // The client's numeric address ("192.168.8.21"), "" if unknown. The
+    // socket's peer, so behind a proxy it is the proxy's.
+    fn peer(): string {
+        if (this.peer_fd < 0) { return ""; }
+        return socket_peer_addr(this.peer_fd);
+    }
 
     // The path a route is matched against: percent-decoded and dot-segment
     // free. `/a/%2e%2e/b` and `/a/../b` both arrive here as `/b`, so a handler
@@ -2208,6 +2220,7 @@ export class Server {
             }
 
             let req = new ServerRequest(raw);
+            req.peer_fd = c.fd as int;
             let bad = this.parse_head(raw, used, req);
             if (bad != 0) { this.send_error(c, bad); return; }
             let end_out = req.head_end;
@@ -2764,6 +2777,7 @@ export class Server {
                 if (hdr_end < 0) { break; }
 
                 let req = new ServerRequest(cn.raw);
+                req.peer_fd = cn.sock.fd as int;
                 let bad = this.parse_head(cn.raw, cn.used, req);
                 if (bad != 0) { this.send_error(cn.sock, bad); return false; }
 
