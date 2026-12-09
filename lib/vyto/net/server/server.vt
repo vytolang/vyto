@@ -62,30 +62,36 @@ import { Logger, logger } from "vyto/util/log";
 import { file_open, file_exists } from "vyto/io/file";
 import { getenv, hasEnv } from "vyto/os";
 
-// Plain libc — no shim, nothing to #link. fork/waitpid are the whole pre-fork
-// mechanism; sysconf answers "how many cores".
+#link "ws2_32" if "windows"
+
+// The OS calls outside vyto/net/socket go through native/src/server_shim.c,
+// which has a Windows arm: fork/waitpid are the pre-fork mechanism (POSIX
+// only; -1 on Windows, where run() falls back to one reactor), cores is
+// sysconf or GetSystemInfo, and the static-file calls are spelled so they are
+// right on LLP64 (64-bit offsets, binary mode).
 extern "C" {
-    fn fork(): i32;
-    fn waitpid(pid: i32, status: rawptr, options: i32): i32;
-    fn getpid(): i32;
-    fn sysconf(name: i32): i64;
+    fn vt_srv_fork(): i32;
+    fn vt_srv_waitpid(pid: i32, options: i32): i32;
+    fn vt_srv_cores(): i64;
+    fn vt_srv_is_windows(): i32;
     fn _exit(code: i32);
 
-    // Static files. open/lseek/close/sendfile are plain libc, so no shim.
-    //
-    // The length comes from lseek(SEEK_END) rather than fstat DELIBERATELY:
-    // fstat needs a `struct stat` marshalled across the FFI boundary, and
-    // Vyto has no clean way to express one. Two lseeks cost nothing next to
-    // the open.
-    fn open(path: cstring, flags: i32): i32;
-    fn close(fd: i32): i32;
-    fn lseek(fd: i32, off: i64, whence: i32): i64;
-    fn sendfile(out_fd: i32, in_fd: i32, offset: rawptr, count: i64): i64;
+    // Static files. The length comes from lseek(SEEK_END) rather than fstat
+    // DELIBERATELY: fstat needs a `struct stat` marshalled across the FFI
+    // boundary, and Vyto has no clean way to express one. Two lseeks cost
+    // nothing next to the open.
+    fn vt_srv_open(path: cstring): i32;
+    fn vt_srv_close(fd: i32): i32;
+    fn vt_srv_lseek(fd: i32, off: i64, whence: i32): i64;
+    fn vt_srv_sendfile(sock: i32, fd: i32, count: i64): i64;
 }
-const O_RDONLY: int = 0;
+fn fork(): i32 { return vt_srv_fork(); }
+fn waitpid(pid: i32, status: rawptr, options: i32): i32 { return vt_srv_waitpid(pid, options); }
+fn close(fd: i32): i32 { return vt_srv_close(fd); }
+fn lseek(fd: i32, off: i64, whence: i32): i64 { return vt_srv_lseek(fd, off, whence); }
+fn sendfile(out_fd: i32, in_fd: i32, offset: rawptr, count: i64): i64 { return vt_srv_sendfile(out_fd, in_fd, count); }
 const SEEK_SET: int = 0;
 const SEEK_END: int = 2;
-const SC_NPROCESSORS_ONLN: int = 84;   // Linux value
 
 // Names are Server*-prefixed on purpose: vyto/net/http already exports Request
 // and Response for the *client* side, and an app that both calls and serves
@@ -553,7 +559,7 @@ fn quota_cores(quota_s: string, period_s: string): int {
 //
 // Until that runs, treat the quota branch as written-but-untested.
 export fn core_count(): int {
-    let host = sysconf(SC_NPROCESSORS_ONLN as i32) as int;
+    let host = vt_srv_cores() as int;
     if (host < 1) { host = 1; }
 
     let path = self_cgroup_path();
@@ -840,6 +846,13 @@ class Conn {
     fn hasPending(): bool {
         return this.out_off < this.out.len() || this.file_left > 0
             || this.body_src != null;
+    }
+
+    // Between requests on a kept-alive connection: one served, no bytes of
+    // the next, nothing left to send or stream.
+    fn idle(): bool {
+        return this.served > 0 && this.used == 0 && !this.hasPending()
+            && this.stream_sink == null && this.upgrade_cb == null;
     }
 
     // The builder responses are written into. Pipelined responses append to the
@@ -1203,7 +1216,7 @@ export class ServerResponse {
     // user-space. Core ships the syscall and the framing; the policy above it
     // is somebody else's opinion.
     fn sendFile(status: int, path: string): bool {
-        let fd = open(path.cstr(), O_RDONLY as i32) as int;
+        let fd = vt_srv_open(path.cstr()) as int;
         if (fd < 0) { return false; }
         let n = lseek(fd as i32, 0 as i64, SEEK_END as i32) as int;
         if (n < 0) { close(fd as i32); return false; }
@@ -1365,6 +1378,60 @@ class Route {
 }
 
 // ----------------------------------------------------------------- server
+// The reactor's state between turns (Server.step): what reactor() kept in
+// locals while it owned the loop.
+//
+// Connections are kept in a table indexed by fd. On POSIX an fd is small and
+// the table is sized max_conns up front; a Windows SOCKET is a larger number
+// (a multiple of 4, in the hundreds or thousands), so the table grows to
+// the highest one seen, up to SLOT_CAP. The connection limit is `live`
+// against max_conns, never the size of an fd.
+const SLOT_CAP: int = 1048576;
+
+class Reactor {
+    listener: Socket;
+    lfd: int;
+    poll: PollSet;
+    slots: Conn[];
+    live: int;              // connections currently held
+    warned_fd: bool;        // fd-exhaustion warning is one-shot
+    last_sweep: int;
+    // -1, not 0: this bounds the sweep as `0..hi_fd+1`, so a 0 sentinel
+    // makes the sweep read slot 0 before any connection has ever been
+    // accepted. Harmless while the table is large, and an out-of-bounds
+    // panic the moment it is empty.
+    hi_fd: int;             // highest connection fd seen; bounds the sweep
+    blocked: bool[];        // out-param for drive()
+    drain_until: int;
+    max_conns: int;
+    done: bool;
+
+    fn init(listener: Socket, max_conns: int) {
+        this.listener = listener;
+        this.lfd = listener.fd as int;
+        this.poll = new PollSet();
+        this.slots = [];
+        let n = max_conns;
+        if (n > 65536) { n = 65536; }
+        for (let i in 0..n) { this.slots.push(null); }
+        this.live = 0;
+        this.warned_fd = false;
+        this.last_sweep = mono_ms();
+        this.hi_fd = -1;
+        this.blocked = [false];
+        this.drain_until = 0;
+        this.max_conns = max_conns;
+        this.done = false;
+    }
+
+    // Room in the table for fd, growing it if need be; false past SLOT_CAP.
+    fn fits(fd: int): bool {
+        if (fd < 0 || fd >= SLOT_CAP) { return false; }
+        while (this.slots.len <= fd) { this.slots.push(null); }
+        return true;
+    }
+}
+
 export class Server {
     port: int;
     host: string;
@@ -1372,6 +1439,9 @@ export class Server {
     routes: Route[];
     running: bool;
     listener: Socket;
+    rx: Reactor;               // the reactor between turns; null until started
+    fd_add: fn(int);           // watchFds(): a socket the reactor now waits on
+    fd_drop: fn(int);          // and one it no longer does
     workers: int;        // 0 = one per core
     max_conns: int;      // fd table size; a connection past this is refused
     // Accept-queue depth passed to listen(2). The kernel clamps this to
@@ -1470,6 +1540,9 @@ export class Server {
         this.error_page = null;
         this.on_request = null;
         this.body_sink = null;
+        this.rx = null;
+        this.fd_add = null;
+        this.fd_drop = null;
         this.stats = new ServerStats();
         this.drain_ms = 10000;
         this.draining = false;
@@ -2205,6 +2278,15 @@ export class Server {
     // O(1), no hashing, no node per connection. A fd past the table is closed
     // rather than grown into — an unbounded table is itself an attack.
     fn reactor(listener: Socket, max_conns: int): bool {
+        if (!this.start_on(listener, max_conns)) { return false; }
+        while (this.step(1000) >= 0) { }
+        return true;
+    }
+
+    // Set up the reactor on `listener` without entering its loop: step()
+    // then takes one turn at a time. reactor() is exactly start_on + step
+    // until done, so the blocking path and the stepped one are the same code.
+    fn start_on(listener: Socket, max_conns: int): bool {
         // A table that cannot hold a connection is a misconfiguration, not a
         // server. Fail loudly here rather than accepting and refusing every
         // connection in silence.
@@ -2216,210 +2298,243 @@ export class Server {
         // accept() until it fails, and on a blocking listener that last call
         // parks the whole reactor forever.
         listener.setNonBlocking(true);
-        let lfd = listener.fd as int;
-
-        let poll = new PollSet();
-        if (!poll.add(listener, POLL_READ)) { return false; }
-
-        let slots: Conn[] = [];
-        for (let i in 0..max_conns) { slots.push(null); }
-        let live = 0;              // connections currently held
-        let warned_fd = false;     // fd-exhaustion warning is one-shot
-        let last_sweep = mono_ms();
-        // -1, not 0: this bounds the sweep as `0..hi_fd+1`, so a 0 sentinel
-        // makes the sweep read slot 0 before any connection has ever been
-        // accepted. Harmless while the table is large, and an out-of-bounds
-        // panic the moment it is empty.
-        let hi_fd = -1;            // highest connection fd seen; bounds the sweep
-        let blocked: bool[] = [false];   // out-param for drive()
-
+        let rx = new Reactor(listener, max_conns);
+        if (!rx.poll.add(listener, POLL_READ)) { return false; }
+        this.rx = rx;
         this.running = true;
         // Drain state. stop() flips `running`; the loop then stops accepting
         // and keeps serving what is already open until it is done or the
         // budget expires. Exiting immediately, as this used to, loses every
         // in-flight request — including the one whose handler called stop().
         this.draining = false;
-        let drain_until = 0;
+        this.fd_opened(rx.lfd);
+        return true;
+    }
 
-        while (true) {
-            if (!this.running && !this.draining) {
-                this.draining = true;
-                drain_until = mono_ms() + this.drain_ms;
-                // Stop accepting first. The listener has to leave the PollSet
-                // too, or every wakeup reports it readable and the loop spins
-                // on a listener nobody will accept from.
-                poll.removeFd(lfd);
-                listener.close();
-                this.log.info("draining: " + str(live) + " connections, "
-                              + str(this.drain_ms) + "ms budget");
-            }
-            if (this.draining) {
-                if (live <= 0) {
-                    this.log.info("drain complete, all connections finished");
-                    break;
-                }
-                if (mono_ms() > drain_until) {
-                    this.log.warn("drain budget expired with " + str(live)
-                                  + " connections still open");
-                    // Uploads still in flight are abandoned by the shutdown,
-                    // not by the peer, and their sinks are told so before the
-                    // slots are dropped.
-                    for (let f2 in 0..hi_fd + 1) {
-                        let cn2 = slots[f2];
-                        if (cn2 != null) {
-                            cn2.abort_stream(ABORT_SHUTDOWN);
-                            cn2.abort_source(ABORT_SHUTDOWN);
-                        }
-                    }
-                    break;
-                }
-            }
+    fn fd_opened(fd: int) { if (this.fd_add != null) { this.fd_add(fd); } }
+    fn fd_closed(fd: int) { if (this.fd_drop != null) { this.fd_drop(fd); } }
 
-            let n = poll.wait(1000);
-            if (n < 0) { break; }
-
-            // Sweep idle connections. This is the Slowloris defence: a peer
-            // that opens a socket and never finishes its headers is dropped on
-            // its deadline, not never.
-            //
-            // Two bounds, both measured rather than guessed. It used to run on
-            // every wakeup over the whole table: at the peak configuration
-            // (16 workers, 200 connections) that scanned 4,096 slots to find
-            // ~12 live ones, 99.7% waste, tens of thousands of times a second.
-            // Dropping idle connections is inherently coarse work — once every
-            // SWEEP_INTERVAL_MS is ample — and the scan need only reach the
-            // highest fd ever handed out.
-            let now = mono_ms();
-            if (now - last_sweep >= SWEEP_INTERVAL_MS) {
-                last_sweep = now;
-                for (let f in 0..hi_fd + 1) {
-                    let cn = slots[f];
-                    if (cn == null) { continue; }
-                    // A connection streaming a RESPONSE is judged on its own
-                    // budget. `deadline` measures inbound silence, and an event
-                    // stream is silent inbound by design -- swept on that, every
-                    // stream would die at recv_timeout_ms (15s), which looks
-                    // like it works until something needs to outlive it.
-                    let over = now > cn.deadline;
-                    if (cn.body_src != null) { over = now > cn.src_deadline; }
-                    if (over) {
-                        // A sink mid-upload is told WHY, not merely dropped.
-                        cn.abort_stream(ABORT_TIMEOUT);
-                        cn.abort_source(ABORT_TIMEOUT);
-                        poll.removeFd(f);
-                        cn.sock.close();
-                        slots[f] = null;
-                        live -= 1;
-                        this.stats.conns_dropped_idle += 1;
-                        this.stats.conns_live = live;
-                    }
+    // One turn of the reactor: wait up to timeout_ms (0 = not at all, -1 =
+    // until something happens) for the listener or a connection, then serve
+    // what is ready. Returns how many sockets were ready, or -1 once the
+    // reactor has finished (stopped and drained, or the wait failed) -- the
+    // caller's cue to stop calling.
+    fn step(timeout_ms: int): int {
+        let rx = this.rx;
+        if (rx == null || rx.done) { return -1; }
+        let listener = rx.listener;
+        let lfd = rx.lfd;
+        let poll = rx.poll;
+        let max_conns = rx.max_conns;
+        let blocked = rx.blocked;
+        if (!this.running && !this.draining) {
+            this.draining = true;
+            rx.drain_until = mono_ms() + this.drain_ms;
+            // Stop accepting first. The listener has to leave the PollSet
+            // too, or every wakeup reports it readable and the loop spins
+            // on a listener nobody will accept from.
+            poll.removeFd(lfd);
+            this.fd_closed(lfd);
+            listener.close();
+            this.log.info("draining: " + str(rx.live) + " connections, "
+                          + str(this.drain_ms) + "ms budget");
+        }
+        if (this.draining) {
+            // A keep-alive connection waiting for its next request has
+            // nothing to finish, and its client may hold it open for as long
+            // as it likes: left alone it would hold the drain to its budget.
+            // Close it now. A request racing the close fails on a reused
+            // connection, which HTTP clients already retry.
+            for (let fi in 0..rx.hi_fd + 1) {
+                let ci = rx.slots[fi];
+                if (ci != null && ci.idle()) {
+                    poll.removeFd(fi);
+                    this.fd_closed(fi);
+                    ci.sock.close();
+                    rx.slots[fi] = null;
+                    rx.live -= 1;
                 }
             }
-
-            for (let i in 0..n) {
-                let fd = poll.readyFd(i);
-                if (fd == lfd && !this.draining) {
-                    // Drain the accept queue; one wakeup can cover many.
-                    //
-                    // accept() returning null is ambiguous — it covers both
-                    // "queue empty" (normal) and "out of file descriptors"
-                    // (EMFILE, fatal to throughput). Those look identical here
-                    // and the second one is silent, which is how a server can
-                    // stall at ~1,019 connections per worker on a default
-                    // ulimit of 1024 while every metric says it is healthy:
-                    // connections stay ESTABLISHED, they just sit in the kernel
-                    // accept queue forever. Counting consecutive empty accepts
-                    // against connections held makes it visible.
-                    let accepted_now = 0;
-                    while (true) {
-                        let c = listener.accept();
-                        if (c == null) {
-                            // Nothing accepted this round while the table is
-                            // nearly full is the EMFILE signature. Warn once.
-                            if (accepted_now == 0 && live >= max_conns - 8 && !warned_fd) {
-                                warned_fd = true;
-                                this.log.error("accept() failing with "
-                                      + str(live) + " connections held — likely "
-                                      + "out of file descriptors (ulimit -n). "
-                                      + "Connections will queue unserved.");
-                            }
-                            break;
-                        }
-                        accepted_now += 1;
-                        let cfd = c.fd as int;
-                        // Table full. Close and stop draining this round rather
-                        // than continuing: once fds reach the table size every
-                        // further accept will too, so continuing would spin.
-                        // Breaking costs one wakeup, which is the cheap side.
-                        if (cfd >= max_conns) {
-                            this.stats.conns_refused_full += 1;
-                            c.close(); break;
-                        }
-                        c.setNonBlocking(true);
-                        c.setNoDelay(true);
-                        slots[cfd] = new Conn(c, this.limits);
-                        live += 1;
-                        this.stats.conns_accepted += 1;
-                        this.stats.conns_live = live;
-                        if (cfd > hi_fd) { hi_fd = cfd; }
-                        poll.add(c, POLL_READ);
+            this.stats.conns_live = rx.live;
+            if (rx.live <= 0) {
+                this.log.info("drain complete, all connections finished");
+                rx.done = true;
+                return -1;
+            }
+            if (mono_ms() > rx.drain_until) {
+                this.log.warn("drain budget expired with " + str(rx.live)
+                              + " connections still open");
+                // Uploads still in flight are abandoned by the shutdown,
+                // not by the peer, and their sinks are told so before the
+                // slots are dropped.
+                // They are closed, and a watcher told, so a caller's
+                // loop does not go on waiting on sockets nobody serves.
+                for (let f2 in 0..rx.hi_fd + 1) {
+                    let cn2 = rx.slots[f2];
+                    if (cn2 != null) {
+                        cn2.abort_stream(ABORT_SHUTDOWN);
+                        cn2.abort_source(ABORT_SHUTDOWN);
+                        poll.removeFd(f2);
+                        this.fd_closed(f2);
+                        cn2.sock.close();
+                        rx.slots[f2] = null;
+                        rx.live -= 1;
                     }
-                    continue;
                 }
+                this.stats.conns_live = rx.live;
+                rx.done = true;
+                return -1;
+            }
+        }
 
-                let cn = slots[fd];
-                if (cn == null) { poll.removeFd(fd); continue; }
+        let n = poll.wait(timeout_ms);
+        if (n < 0) { rx.done = true; return -1; }
 
-                let alive = this.drive(cn, blocked);
-                if (!alive) {
-                    // Any sink still open here never got its body. The reason
-                    // is the peer going away — a rejection or a timeout already
-                    // aborted with its own reason, and abort_stream is
-                    // idempotent so this cannot double-fire.
-                    cn.abort_stream(ABORT_CONNECTION_LOST);
-                    // The ordinary end of an event stream: the peer left.
-                    cn.abort_source(ABORT_CONNECTION_LOST);
-                    poll.removeFd(fd);
-                    slots[fd] = null;
-                    live -= 1;
-                    this.stats.conns_live = live;
-                    // An upgraded connection leaves the reactor ALIVE. Closing
-                    // it here would hand the callback a dead fd; ownership has
-                    // already passed, and closing it is now the callback's job.
-                    if (cn.upgrade_cb != null) {
-                        let cb = cn.upgrade_cb;
-                        cn.upgrade_cb = null;
-                        // Handed over BLOCKING. The reactor made it
-                        // non-blocking for its own use, and a callback that
-                        // does the obvious thing — recv, then reply — would
-                        // otherwise get an instant empty read and answer
-                        // before the peer had said anything.
-                        //
-                        // The callback runs on this worker's thread, so it
-                        // parks the whole reactor and every other connection
-                        // on it. That is the honest contract for a synchronous
-                        // handoff with no thread model: keep it short, or hand
-                        // the fd somewhere else and return.
-                        cn.sock.setNonBlocking(false);
-                        cb(cn.sock);
-                    } else {
-                        cn.sock.close();
-                    }
-                    continue;
-                }
-                // Track POLL_WRITE only while there is something to write.
-                // Leaving it armed would make every wakeup report this socket
-                // ready and spin the loop.
-                if (blocked[0] && !cn.want_write) {
-                    cn.want_write = true;
-                    poll.modify(cn.sock, POLL_READ | POLL_WRITE);
-                } else if (!blocked[0] && cn.want_write) {
-                    cn.want_write = false;
-                    poll.modify(cn.sock, POLL_READ);
+        // Sweep idle connections. This is the Slowloris defence: a peer
+        // that opens a socket and never finishes its headers is dropped on
+        // its deadline, not never.
+        //
+        // Two bounds, both measured rather than guessed. It used to run on
+        // every wakeup over the whole table: at the peak configuration
+        // (16 workers, 200 connections) that scanned 4,096 slots to find
+        // ~12 live ones, 99.7% waste, tens of thousands of times a second.
+        // Dropping idle connections is inherently coarse work — once every
+        // SWEEP_INTERVAL_MS is ample — and the scan need only reach the
+        // highest fd ever handed out.
+        let now = mono_ms();
+        if (now - rx.last_sweep >= SWEEP_INTERVAL_MS) {
+            rx.last_sweep = now;
+            for (let f in 0..rx.hi_fd + 1) {
+                let cn = rx.slots[f];
+                if (cn == null) { continue; }
+                // A connection streaming a RESPONSE is judged on its own
+                // budget. `deadline` measures inbound silence, and an event
+                // stream is silent inbound by design -- swept on that, every
+                // stream would die at recv_timeout_ms (15s), which looks
+                // like it works until something needs to outlive it.
+                let over = now > cn.deadline;
+                if (cn.body_src != null) { over = now > cn.src_deadline; }
+                if (over) {
+                    // A sink mid-upload is told WHY, not merely dropped.
+                    cn.abort_stream(ABORT_TIMEOUT);
+                    cn.abort_source(ABORT_TIMEOUT);
+                    poll.removeFd(f);
+                    this.fd_closed(f);
+                    cn.sock.close();
+                    rx.slots[f] = null;
+                    rx.live -= 1;
+                    this.stats.conns_dropped_idle += 1;
+                    this.stats.conns_live = rx.live;
                 }
             }
         }
-        return true;
+
+        for (let i in 0..n) {
+            let fd = poll.readyFd(i);
+            if (fd == lfd && !this.draining) {
+                // Drain the accept queue; one wakeup can cover many.
+                //
+                // accept() returning null is ambiguous — it covers both
+                // "queue empty" (normal) and "out of file descriptors"
+                // (EMFILE, fatal to throughput). Those look identical here
+                // and the second one is silent, which is how a server can
+                // stall at ~1,019 connections per worker on a default
+                // ulimit of 1024 while every metric says it is healthy:
+                // connections stay ESTABLISHED, they just sit in the kernel
+                // accept queue forever. Counting consecutive empty accepts
+                // against connections held makes it visible.
+                let accepted_now = 0;
+                while (true) {
+                    let c = listener.accept();
+                    if (c == null) {
+                        // Nothing accepted this round while the table is
+                        // nearly full is the EMFILE signature. Warn once.
+                        if (accepted_now == 0 && rx.live >= max_conns - 8 && !rx.warned_fd) {
+                            rx.warned_fd = true;
+                            this.log.error("accept() failing with "
+                                  + str(rx.live) + " connections held — likely "
+                                  + "out of file descriptors (ulimit -n). "
+                                  + "Connections will queue unserved.");
+                        }
+                        break;
+                    }
+                    accepted_now += 1;
+                    let cfd = c.fd as int;
+                    // Table full. Close and stop draining this round rather
+                    // than continuing: once fds reach the table size every
+                    // further accept will too, so continuing would spin.
+                    // Breaking costs one wakeup, which is the cheap side.
+                    if (rx.live >= max_conns || !rx.fits(cfd)) {
+                        this.stats.conns_refused_full += 1;
+                        c.close(); break;
+                    }
+                    c.setNonBlocking(true);
+                    c.setNoDelay(true);
+                    rx.slots[cfd] = new Conn(c, this.limits);
+                    rx.live += 1;
+                    this.stats.conns_accepted += 1;
+                    this.stats.conns_live = rx.live;
+                    if (cfd > rx.hi_fd) { rx.hi_fd = cfd; }
+                    poll.add(c, POLL_READ);
+                    this.fd_opened(cfd);
+                }
+                continue;
+            }
+
+            if (fd < 0 || fd >= rx.slots.len) { poll.removeFd(fd); continue; }
+            let cn = rx.slots[fd];
+            if (cn == null) { poll.removeFd(fd); continue; }
+
+            let alive = this.drive(cn, blocked);
+            if (!alive) {
+                // Any sink still open here never got its body. The reason
+                // is the peer going away — a rejection or a timeout already
+                // aborted with its own reason, and abort_stream is
+                // idempotent so this cannot double-fire.
+                cn.abort_stream(ABORT_CONNECTION_LOST);
+                // The ordinary end of an event stream: the peer left.
+                cn.abort_source(ABORT_CONNECTION_LOST);
+                poll.removeFd(fd);
+                this.fd_closed(fd);
+                rx.slots[fd] = null;
+                rx.live -= 1;
+                this.stats.conns_live = rx.live;
+                // An upgraded connection leaves the reactor ALIVE. Closing
+                // it here would hand the callback a dead fd; ownership has
+                // already passed, and closing it is now the callback's job.
+                if (cn.upgrade_cb != null) {
+                    let cb = cn.upgrade_cb;
+                    cn.upgrade_cb = null;
+                    // Handed over BLOCKING. The reactor made it
+                    // non-blocking for its own use, and a callback that
+                    // does the obvious thing — recv, then reply — would
+                    // otherwise get an instant empty read and answer
+                    // before the peer had said anything.
+                    //
+                    // The callback runs on this worker's thread, so it
+                    // parks the whole reactor and every other connection
+                    // on it. That is the honest contract for a synchronous
+                    // handoff with no thread model: keep it short, or hand
+                    // the fd somewhere else and return.
+                    cn.sock.setNonBlocking(false);
+                    cb(cn.sock);
+                } else {
+                    cn.sock.close();
+                }
+                continue;
+            }
+            // Track POLL_WRITE only while there is something to write.
+            // Leaving it armed would make every wakeup report this socket
+            // ready and spin the loop.
+            if (blocked[0] && !cn.want_write) {
+                cn.want_write = true;
+                poll.modify(cn.sock, POLL_READ | POLL_WRITE);
+            } else if (!blocked[0] && cn.want_write) {
+                cn.want_write = false;
+                poll.modify(cn.sock, POLL_READ);
+            }
+        }
+        return n;
     }
 
     // Dispatch one parsed request and append its response to the connection.
@@ -2783,6 +2898,42 @@ export class Server {
         return this.reactor(this.listener, this.max_conns);
     }
 
+    // Serve without taking over the loop: bind (unless bind() already did),
+    // then call step() from a loop of your own -- a window's, say -- with
+    // watchFds() saying which sockets to wake on. runSingle() is exactly
+    // this, stepping until stop() has drained it.
+    //
+    //     srv.watchFds((fd) => { ... add_poll_fd(fd, ...) ... },
+    //                  (fd) => { ... remove it ... });
+    //     srv.start();
+    //     ... each time a socket is ready: srv.step(0);
+    fn start(): bool {
+        if (this.listener == null) {
+            this.listener = socket_listen_on(this.host, this.port, this.backlog);
+            if (this.listener == null) { return false; }
+            this.port = this.listener.localPort();
+        }
+        return this.start_on(this.listener, this.max_conns);
+    }
+
+    // Be told as the reactor starts and stops waiting on a socket: the
+    // listener at start(), each connection as it is accepted and as it goes.
+    // A GUI loop registers them as wake sources and calls step(0) when one
+    // is ready. Per socket, not one handle for the set, because Win32's
+    // window loop waits on sockets one by one (WSAEventSelect); on Linux one
+    // epoll fd would do, but this is the shape both can use. Set before start().
+    fn watchFds(add: fn(int), drop: fn(int)): Server {
+        this.fd_add = add;
+        this.fd_drop = drop;
+        return this;
+    }
+
+    // Connections held right now; 0 before start().
+    fn liveConns(): int {
+        if (this.rx == null) { return 0; }
+        return this.rx.live;
+    }
+
     // Pre-fork: one worker per core, each with its own SO_REUSEPORT listener
     // and its own reactor. The kernel hashes connections across workers, so
     // there is no thundering herd and no shared accept lock.
@@ -2795,6 +2946,8 @@ export class Server {
     //   * No atomics. Workers share nothing, so refcounts stay non-atomic.
     //     Threads would force atomic RC on every object in the program.
     fn run(): bool {
+        // No fork on Windows: one reactor, which is what runSingle() is
+        if (vt_srv_is_windows() == 1) { return this.runSingle(); }
         let n = this.workers;
         if (n <= 0) { n = core_count(); }
         if (n < 1) { n = 1; }

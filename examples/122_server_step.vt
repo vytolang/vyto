@@ -1,0 +1,82 @@
+// vyto/net/server, stepped from the caller's own loop: start() binds, step()
+// takes one turn of the reactor, watchFds() says which sockets to wake on.
+// That is how a server lives inside a GUI program's window loop, and it is
+// also what lets one process be server and client at once: here an HttpPool
+// (curl) and the server take turns, neither ever blocking, so the requests
+// below really travel over loopback with no thread and no second process.
+//
+// A blocking client (Request.send) against a server in the same thread would
+// deadlock: nothing would ever step the server. Poll it instead.
+
+import { server, Server, ServerRequest, ServerResponse } from "vyto/net/server";
+import { HttpPool, PooledResponse, http_request } from "vyto/net/http";
+import { writefile, file_remove } from "vyto/io/file";
+import { monoMs } from "vyto/util/time";
+
+class Fds {
+    added: int[];
+    dropped: int[];
+    fn init() { this.added = []; this.dropped = []; }
+    fn open_now(): int { return this.added.len - this.dropped.len; }
+}
+
+// Step both until the request `id` is answered: its status and body.
+fn exchange(srv: Server, pool: HttpPool, id: int): string {
+    for (let turn in 0..2000) {
+        srv.step(0);
+        for (let r in pool.poll(1)) {
+            if (r.id == id) { return `{r.resp.status()} ` + r.resp.text(); }
+        }
+    }
+    return "no answer";
+}
+
+fn main() {
+    let fds = new Fds();
+    let srv = server(0).bindHost("127.0.0.1").withDrainMs(2000);
+    srv.get("/hello", (req, res) => { res.text(200, "hello from the loop"); });
+    srv.post("/echo", (req, res) => { res.text(200, "echo:" + req.bodyText()); });
+    srv.get("/file", (req, res) => { res.sendFile(200, "122_server_step.tmp"); });
+    srv.watchFds((fd) => { fds.added.push(fd); }, (fd) => { fds.dropped.push(fd); });
+    srv.log.timestamps(false);
+
+    print("before start: " + `{srv.step(0)}`);
+    print("started: " + `{srv.start()}`);
+    print("port given: " + `{srv.port > 0}`);
+    print("waits on the listener: " + `{fds.added.len == 1 && fds.added[0] >= 0}`);
+    print("nothing waiting, no wait: " + `{srv.step(0)}`);
+
+    let base = `http://127.0.0.1:{srv.port}`;
+    let pool = new HttpPool();
+    print("GET  " + exchange(srv, pool, pool.add(http_request("GET", base + "/hello").timeoutMs(5000))));
+    print("POST " + exchange(srv, pool, pool.add(http_request("POST", base + "/echo").body("abc").timeoutMs(5000))));
+    print("404  " + exchange(srv, pool, pool.add(http_request("GET", base + "/nope").timeoutMs(5000))).slice(0, 3));
+    print("a connection was watched: " + `{fds.added.len >= 2}`);
+
+    // A file body goes out through the shim's sendfile (read + send on
+    // Windows) in binary: \r\n must arrive as it was written.
+    let content = "line one\r\nline two\r\n";
+    let i = 0;
+    while (i < 6) { content = content + content; i += 1; }
+    writefile("122_server_step.tmp", content);
+    let got = exchange(srv, pool, pool.add(http_request("GET", base + "/file").timeoutMs(5000)));
+    print("file: " + `{got == "200 " + content} {content.len}`);
+    file_remove("122_server_step.tmp");
+
+    // stop() drains: the listener goes first, then each connection as it
+    // finishes, and step() says -1 when there is nothing left. The client
+    // still holds its kept-alive connection open, idle between requests:
+    // the drain closes it at once rather than waiting out its budget.
+    srv.stop();
+    let last = 0;
+    let t0 = monoMs();
+    for (let turn in 0..2000) {
+        last = srv.step(10);
+        if (last < 0) { break; }
+    }
+    print("stopped: " + `{last}`);
+    print("an idle client did not hold the drain: " + `{monoMs() - t0 < 1000}`);
+    pool = null;
+    print("every socket watched was dropped: " + `{fds.open_now() == 0}`);
+    print("after stop: " + `{srv.step(0)}`);
+}

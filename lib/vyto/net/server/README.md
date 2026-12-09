@@ -17,6 +17,40 @@ fn main() {
 `run()` pre-forks one worker per core. `runSingle()` runs one reactor in this
 process — the right mode for tests and for a debugger.
 
+## Inside another loop: `start()` and `step()`
+
+A program that already has a loop — a window's, say — cannot hand it to
+`runSingle()`. `start()` binds and sets the reactor up without entering it;
+`step(timeout_ms)` then takes one turn (0 = never wait) and returns how many
+sockets were ready, or -1 once it has stopped and drained. `runSingle()` is
+exactly `start()` and `step()` in a loop, so both paths are one code path.
+
+```vyto
+srv.watchFds((fd) => { ids.set(`{fd}`, win.add_poll_fd(fd, () => { srv.step(0); }, true)); },
+             (fd) => { win.remove_poll_source(ids.get_or(`{fd}`, -1)); ids.remove(`{fd}`); });
+srv.start();
+```
+
+`watchFds(add, drop)` reports the listener at `start()` and each connection as
+it is accepted and as it goes, so the loop wakes on exactly those sockets. Per
+socket, not one handle for the set, because Win32's window loop waits on
+sockets one by one (`WSAEventSelect`, at most 63); on Linux one epoll fd would
+have done, but this is the shape both can use. Handlers then run on the loop's
+own thread, between its events.
+
+The same pair lets one process be **server and client at once** — an
+`HttpPool` polled with `poll(0)` and the server stepped in turn
+(`examples/122_server_step.vt`). A blocking `Request.send()` to your own
+server deadlocks: nothing steps it.
+
+## Windows
+
+Builds and serves on windows-x64 (`examples/91_server.vt` and
+`122_server_step.vt` are in the Windows slice). There is no fork, so `run()`
+is `runSingle()` there. The OS calls the server makes outside `vyto/net/socket`
+go through `native/src/server_shim.c`: static files are opened in binary mode
+with 64-bit offsets, and `sendfile` is a read and a send.
+
 ## Two axes, both needed
 
 **Reactor** — one `PollSet` (epoll, `poll(2)` elsewhere) holding thousands of
@@ -92,8 +126,9 @@ request-smuggling class of bug.
 
 What is genuinely still missing, and each is core:
 
-- **Signal handling.** `stop()` drains — closes the listener, finishes what is
-  in flight within `withDrainMs()` — but nothing triggers it from outside the
+- **Signal handling.** `stop()` drains — closes the listener and any
+  kept-alive connection idle between requests at once, finishes what is in
+  flight within `withDrainMs()` — but nothing triggers it from outside the
   process, so `SIGTERM` still kills workers where they stand. The self-pipe
   shim it needs exists (`vyto/os/reactor`'s `onSignal`); it is not wired in.
   This is the biggest gap.
@@ -107,7 +142,8 @@ bytes, us)` and `ServerStats` ship, and the format, sink and `/metrics`
 endpoint are user-space by design — see "what belongs in this server" in
 `local/docs/HTTP.md`, which also carries the measurements and roadmap.
 
-Tested by `examples/91_server.vt` — 32 assertions over routing, parsing, limits,
+Tested by `examples/91_server.vt` (with `122_server_step.vt` for the stepped
+reactor) — 32 assertions over routing, parsing, limits,
 buffer growth, and the framing rules, with the security-critical subset promoted
 from `local/bench/http/srv_proto.vt`. The concurrency cases (many simultaneous
 connections, a stalled client not blocking a healthy one, worker resurrection)
