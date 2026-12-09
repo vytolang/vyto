@@ -675,6 +675,7 @@ class Conn {
     raw: byte[];
     used: int;
     cap: int;           // hard ceiling; raw.len grows toward this, never past
+    head_cap: int;      // the most a request's head may take before its blank line
     served: int;
     deadline: int;      // monotonic ms; past this the connection is dropped
 
@@ -747,7 +748,11 @@ class Conn {
 
     fn init(sock: Socket, L: Limits) {
         this.sock = sock;
-        this.cap = L.max_request_line + L.max_header_bytes + 1024;
+        // A head, then a buffered body after it in the same buffer: the
+        // ceiling is both. It was the head alone once, which turned every
+        // body over ~41 KB into a 413 whatever max_body_bytes said.
+        this.head_cap = L.max_request_line + L.max_header_bytes + 1024;
+        this.cap = this.head_cap + L.max_body_bytes;
         let n = CONN_INIT_BYTES;
         if (n > this.cap) { n = this.cap; }
         this.raw = bytes(n);
@@ -2243,8 +2248,15 @@ export class Server {
             if (blen > 0) {
                 // The body lands in `raw` directly after the head, so the
                 // request stays one buffer and body() is a view like everything
-                // else. If it will not fit, that is 413 before any read.
-                if (end_out + blen > cap) { this.send_error(c, 413); return; }
+                // else. Past max_body_bytes it is 413 before any read; the
+                // buffer grows only for a body that is allowed.
+                if (blen > L.max_body_bytes) { this.send_error(c, 413); return; }
+                if (end_out + blen > raw.len) {
+                    let nb = bytes(end_out + blen);
+                    for (let k in 0..used) { nb[k] = raw[k]; }
+                    raw = nb;
+                    req.raw = raw;
+                }
 
                 let have = used - end_out;          // arrived with the head
                 if (have > blen) { have = blen; }   // pipelined bytes are not ours
@@ -2764,7 +2776,13 @@ export class Server {
                 // request path costs.
                 drained = r.data.len < RECV_CHUNK;
 
-                if (!cn.reserve(cn.used + r.data.len)) { this.send_error(cn.sock, 431); return false; }
+                // A head still without its blank line is held to the head's
+                // cap, not the body's: the scan runs only past that size.
+                if (cn.used + r.data.len > cn.head_cap && find_head_end(cn.raw, cn.used) < 0) {
+                    this.send_error(cn.sock, 431);
+                    return false;
+                }
+                if (!cn.reserve(cn.used + r.data.len)) { this.send_error(cn.sock, 413); return false; }
                 for (let k in 0..r.data.len) { cn.raw[cn.used + k] = r.data[k]; }
                 cn.used += r.data.len;
                 cn.deadline = mono_ms() + L.recv_timeout_ms;
