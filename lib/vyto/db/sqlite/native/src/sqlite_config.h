@@ -44,6 +44,13 @@
  * interacts badly with the one-connection-per-worker model. */
 #define SQLITE_OMIT_SHARED_CACHE 1
 
+/* ATTACH allows 10 databases by default, which caps a program that keeps one
+ * file per source (per device, per branch, per month) and reads them together
+ * through one connection. 125 is SQLite's own ceiling. Above 30 the attached-db
+ * mask becomes a byte array instead of an int: a few bytes per prepared
+ * statement, nothing on a connection that attaches none. */
+#define SQLITE_MAX_ATTACHED 125
+
 /* WAL is the whole reason a server-side SQLite is usable under concurrency, so
  * it stays in. Left explicit so nobody "optimises" it out with the others. */
 /* (SQLITE_OMIT_WAL is deliberately NOT defined.) */
