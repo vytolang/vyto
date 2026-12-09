@@ -269,6 +269,59 @@ int vsock_peer_addr(int fd, char *buf, int cap) {
     return (int)n;
 }
 
+/* This machine's IPv4 addresses other than loopback, one per line into buf
+   ("192.168.8.10\n10.0.0.4\n"): the length, or -1. What another PC on the
+   network would connect to. POSIX walks the interfaces; Windows resolves its
+   own host name, which needs nothing past ws2_32 and works on Windows 7. */
+#ifndef _WIN32
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
+int vsock_local_addrs(char *buf, int cap) {
+    int n = 0;
+    if (cap <= 0) return -1;
+    buf[0] = 0;
+#ifdef _WIN32
+    if (vs_startup() != 0) return -1;
+    char name[256];
+    if (gethostname(name, sizeof name) != 0) return -1;
+    struct addrinfo hints, *res, *rp;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    if (getaddrinfo(name, NULL, &hints, &res) != 0) return -1;
+    for (rp = res; rp != NULL; rp = rp->ai_next) {
+        struct sockaddr_in *a = (struct sockaddr_in *)rp->ai_addr;
+        if ((ntohl(a->sin_addr.s_addr) >> 24) == 127) continue;
+        char host[INET_ADDRSTRLEN];
+        if (getnameinfo(rp->ai_addr, (vs_socklen_t)rp->ai_addrlen, host, sizeof host, NULL, 0, NI_NUMERICHOST) != 0) continue;
+        int l = (int)strlen(host);
+        if (n + l + 1 >= cap) break;
+        memcpy(buf + n, host, l);
+        n += l;
+        buf[n++] = '\n';
+        buf[n] = 0;
+    }
+    freeaddrinfo(res);
+#else
+    struct ifaddrs *ifs, *i;
+    if (getifaddrs(&ifs) != 0) return -1;
+    for (i = ifs; i != NULL; i = i->ifa_next) {
+        if (i->ifa_addr == NULL || i->ifa_addr->sa_family != AF_INET) continue;
+        if ((i->ifa_flags & IFF_LOOPBACK) || !(i->ifa_flags & IFF_UP)) continue;
+        char host[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &((struct sockaddr_in *)i->ifa_addr)->sin_addr, host, sizeof host) == NULL) continue;
+        int l = (int)strlen(host);
+        if (n + l + 1 >= cap) break;
+        memcpy(buf + n, host, l);
+        n += l;
+        buf[n++] = '\n';
+        buf[n] = 0;
+    }
+    freeifaddrs(ifs);
+#endif
+    return n;
+}
+
 int64_t vsock_send(int fd, const char *buf, int64_t n) {
     return (int64_t)send(VS_FD(fd), buf, (vs_iolen_t)n, MSG_NOSIGNAL);
 }
