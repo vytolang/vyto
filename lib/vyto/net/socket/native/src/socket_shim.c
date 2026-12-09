@@ -160,6 +160,63 @@ int vsock_connect(const char *host, int port) {
     return VS_INT(s);
 }
 
+/* Let a restarted server bind its port at once, and nothing more.
+   - POSIX: SO_REUSEADDR, or a port with connections in TIME_WAIT refuses the
+     bind for a minute or more. It never lets two sockets listen on one port.
+   - Windows: nothing. There SO_REUSEADDR means "share this port with whoever
+     holds it", so a listen on a port another program already serves
+     SUCCEEDED and the two split the connections between them, neither
+     reporting anything; a server's "is the port free?" check could not fail.
+     Windows needs no option to rebind past TIME_WAIT.
+   - Wine: SO_REUSEADDR, as on POSIX. Wine hands the option to the host's
+     sockets, which follow POSIX rules: it shares nothing, and without it a
+     restarted server is refused its port (measured: listen_taken under Wine
+     printed "restart: REFUSED").
+   tests/fixtures/listen_taken.vt checks both halves; run.ps1 on a real
+   Windows. */
+#ifdef _WIN32
+static int vs_under_wine(void) {
+    static int wine = -1;
+    if (wine < 0) {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        wine = (nt && GetProcAddress(nt, "wine_get_version")) ? 1 : 0;
+    }
+    return wine;
+}
+#endif
+
+static void vs_reuse_restart(vsock_t s) {
+#ifdef _WIN32
+    if (vs_under_wine()) {
+        int yes = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, VS_OPTVAL(&yes), sizeof yes);
+    }
+#else
+    int yes = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, VS_OPTVAL(&yes), sizeof yes);
+#endif
+}
+
+/* The permissive bind on every platform, SO_REUSEADDR included: what a
+   careless or hostile program does. Not exported by socket.vt; test probes
+   declare it to check that a listener refuses to be shared. */
+int vsock_listen_shared(const char *host, int port, int backlog) {
+    if (vs_startup() != 0) return -1;
+    vsock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    if (VS_INT(s) < 0) return -1;
+    int yes = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, VS_OPTVAL(&yes), sizeof yes);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((unsigned short)port);
+    if (!host || !*host || inet_pton(AF_INET, host, &a.sin_addr) != 1)
+        a.sin_addr.s_addr = INADDR_ANY;
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) { vs_closesocket(s); return -1; }
+    if (listen(s, backlog) != 0) { vs_closesocket(s); return -1; }
+    return VS_INT(s);
+}
+
 /* reuseport must be set BEFORE bind, so it is a listen parameter rather than
    something a caller can apply to the returned Socket. -1 when reuseport was
    asked for and the platform has no SO_REUSEPORT: a pre-fork server that
@@ -168,10 +225,10 @@ int vsock_listen_ex(const char *host, int port, int backlog, int reuseport) {
     if (vs_startup() != 0) return -1;
     vsock_t s = socket(AF_INET, SOCK_STREAM, 0);
     if (VS_INT(s) < 0) return -1;
-    int yes = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, VS_OPTVAL(&yes), sizeof yes);
+    vs_reuse_restart(s);
     if (reuseport) {
 #ifdef SO_REUSEPORT
+        int yes = 1;
         if (setsockopt(s, SOL_SOCKET, SO_REUSEPORT, VS_OPTVAL(&yes), sizeof yes) != 0) {
             vs_closesocket(s); return -1;
         }
@@ -194,8 +251,7 @@ int vsock_listen(const char *host, int port, int backlog) {
     if (vs_startup() != 0) return -1;
     vsock_t s = socket(AF_INET, SOCK_STREAM, 0);
     if (VS_INT(s) < 0) return -1;
-    int yes = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, VS_OPTVAL(&yes), sizeof yes);
+    vs_reuse_restart(s);
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;

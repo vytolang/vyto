@@ -6,7 +6,15 @@
 //       while the service runs (Windows: SO_EXCLUSIVEADDRUSE)
 import { Channel } from "vyto/desktop/channel";
 import { json_parse, jobj } from "vyto/util/json";
-import { socket_listen_on } from "vyto/net/socket";
+import { socket_listen_on } from "vyto/net/socket";   // brings the shim
+
+// The permissive bind (SO_REUSEADDR everywhere), a hijacker's. Not in
+// socket.vt's exports: socket_listen_on no longer sets SO_REUSEADDR on
+// Windows, so it would be refused even by a listener that is not exclusive.
+extern "C" {
+    fn vsock_listen_shared(host: cstring, port: i32, backlog: i32): i32;
+    fn vsock_close(fd: i32);
+}
 import { getenv } from "vyto/os";
 import { file_open } from "vyto/io/file";
 
@@ -17,8 +25,8 @@ fn main() {
         let probe = new Channel(a[0], a[1], "probe");
         let info = probe.discover();
         if (info == null) { print("steal: no service"); return; }
-        let s = socket_listen_on("127.0.0.1", info.get("port").asInt(), 4);
-        if (s == null) { print("steal: refused"); } else { print("steal: TAKEN"); s.close(); }
+        let fd = vsock_listen_shared("127.0.0.1".cstr(), info.get("port").asInt() as i32, 4 as i32) as int;
+        if (fd < 0) { print("steal: refused"); } else { print("steal: TAKEN"); vsock_close(fd as i32); }
         return;
     }
     let body = jobj();

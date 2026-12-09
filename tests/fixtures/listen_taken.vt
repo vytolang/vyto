@@ -1,0 +1,31 @@
+// A plain listen (socket_listen_on, which vyto/net/server uses) must fail on
+// a port that is already being listened on, and must still rebind at once
+// after a server restart. On Windows the first half failed until the shim
+// stopped setting SO_REUSEADDR there: Windows read it as "share this port",
+// so the second listen below was BOUND and a server's "port in use?" check
+// could never fire. Wine follows Linux socket rules, so only a real Windows
+// shows it (run.ps1); Linux runs it as a regression check of the other half.
+import { socket_listen_on, socket_connect } from "vyto/net/socket";
+
+fn main() {
+    let a = socket_listen_on("", 0, 4);
+    if (a == null) { print("listen: FAILED"); return; }
+    let port = a.localPort();
+
+    let b = socket_listen_on("", port, 4);
+    if (b == null) { print("second listen: refused"); } else { print("second listen: BOUND"); b.close(); }
+
+    // A restart: the server closes its side of a connection first, which
+    // leaves that connection in TIME_WAIT on the server's port, then closes
+    // the listener and listens again on the same port.
+    let c = socket_connect("127.0.0.1", port);
+    if (c == null) { print("connect: FAILED"); return; }
+    let s = a.accept();
+    s.close();
+    let tail = c.recv(16);
+    print(`client saw the close: {tail.len == 0}`);
+    c.close();
+    a.close();
+    let r = socket_listen_on("", port, 4);
+    if (r == null) { print("restart: REFUSED"); } else { print("restart: bound"); r.close(); }
+}

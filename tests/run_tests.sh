@@ -1942,6 +1942,21 @@ else
     fail=1
 fi
 
+# --- vyto/net/socket: a plain listen is refused on a port already listened on,
+#     and a restarted server rebinds at once past TIME_WAIT. The refusal half
+#     is what Windows got wrong (SO_REUSEADDR there shares the port); Linux
+#     guards the rebind half, which fault injection showed it catches. The
+#     Windows half runs in run.ps1 (Wine follows Linux rules) ---
+got=$(./vytoc run tests/fixtures/listen_taken.vt 2>&1)
+if [ "$got" = "$(cat tests/fixtures/listen_taken.expected)" ]; then
+    echo "PASS listen_taken"
+else
+    echo "FAIL listen_taken"
+    echo "--- expected ---"; cat tests/fixtures/listen_taken.expected
+    echo "--- got ---"; printf '%s\n' "$got"
+    fail=1
+fi
+
 # --- vyto/regex: PCRE2 through the shim — groups, named groups, the zero-width
 #     findAll step, embedded NULs, invalid UTF-8, replace's grow-and-retry, and
 #     a hostile pattern hitting the match limit instead of hanging.
