@@ -21,13 +21,17 @@
 // its own sounds loads a WAV (cue_load_wav) or builds samples with note(),
 // buzz() and rest().
 //
-// The mixer opens the default output device once and keeps it running: an
-// idle mixer writes silence every ~10 ms, which costs nothing measurable, and a
-// running device answers play() in one period. Opening is the slow part —
-// 415 ms on PulseAudio here, most of it the backend's own setup — so do it at
-// startup, not on the first alert: alert_sounds() does, and cue_available()
-// does for an app with its own sounds. cue_close() releases the device. With no sound card every play returns false and
-// nothing else happens, so a program needs no "has audio?" branch.
+// The mixer opens the default output device once and keeps it open, but
+// stops it after 3 s of silence: a running device wakes the program every
+// few ms even when nothing sounds (measured on an idle till: 1.6% CPU on a
+// Linux desktop, 2-4% on Windows 7, 0 with sound off). The next play()
+// starts it again, ~1 ms on PulseAudio here; a burst of sounds pays nothing.
+// Opening is the slow part — 415 ms on PulseAudio here, most of it the
+// backend's own setup — so do it at startup, not on the first alert:
+// alert_sounds() does, and cue_available() does for an app with its own
+// sounds. cue_close() releases the device. With no sound card every play
+// returns false and nothing else happens, so a program needs no "has audio?"
+// branch.
 
 import { sin, exp, PI } from "vyto/math";
 import { file_exists } from "vyto/io/file";
@@ -44,6 +48,7 @@ extern "C" {
     fn vcue_set_volume(milli: i32);
     fn vcue_playing(): i32;
     fn vcue_frames(): i64;
+    fn vcue_awake(): i32;
 }
 
 // The mixer's rate. Samples given at another rate are resampled once, when the
@@ -130,6 +135,11 @@ export fn cue_frames_mixed(): int { return vcue_frames() as int; }
 
 // Release the device. Cues stay valid, and the next play reopens it.
 export fn cue_close() { vcue_close(); }
+
+// Whether the device is running. It stops by itself after 3 s of silence,
+// since a running device wakes the program every few ms even when nothing
+// sounds, and the next play starts it again. Open stays open. For tests.
+export fn cue_awake(): bool { return vcue_awake() != 0; }
 
 // ---- synthesis --------------------------------------------------------------
 // Three building blocks, all at CUE_RATE, all ending at exactly zero so that

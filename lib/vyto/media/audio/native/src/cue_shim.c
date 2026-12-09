@@ -41,6 +41,7 @@ void vcue_stop_all(void) { }
 void vcue_set_volume(int32_t milli) { (void)milli; }
 int vcue_playing(void) { return 0; }
 int64_t vcue_frames(void) { return 0; }
+int vcue_awake(void) { return 0; }
 
 #else
 
@@ -49,6 +50,11 @@ int64_t vcue_frames(void) { return 0; }
 
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 ma_context *vaud_context(void);    /* audio_shim.c */
 
@@ -80,6 +86,25 @@ static int32_t g_volume = 1000;     /* atomic, per-mille */
 static int64_t g_frames;            /* atomic: frames mixed with a voice live */
 static Clip *g_clips;               /* every clip not yet freed; Vyto thread only */
 
+/* STOPPING WHEN QUIET. A started device runs its callback every period
+   whether or not anything sounds: measured on a till left idle, PulseAudio's
+   low-latency period woke the process ~300 times a second (1.6% CPU on a
+   desktop; 2-4% on a Windows 7 till), against 0 with sound off. So after
+   IDLE_STOP_FRAMES of silence the callback asks the stopper thread (stop may
+   not be called from the callback) to stop the device; the next play()
+   starts it again. It stays OPEN: opening is the slow part (~0.5 s). The
+   first sound after a quiet spell waits for the start; a burst of them does
+   not. g_lock orders start against stop, so a voice published as the device
+   stops is never left silent: the stopper stops only with every voice FREE,
+   and play() starts the device after publishing. */
+#define IDLE_STOP_FRAMES (CUE_RATE * 3)
+static ma_mutex g_lock;
+static ma_event g_idle_ev;
+static int g_sync;                  /* g_lock and g_idle_ev made, the stopper started */
+static int g_running;               /* the device is started; under g_lock */
+static int64_t g_quiet;             /* callback-only while started: frames since a voice was live */
+static int32_t g_asked;             /* atomic: the callback asked for a stop */
+
 static int cas(int32_t *p, int32_t from, int32_t to) {
     return __atomic_compare_exchange_n(p, &from, to, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
@@ -110,7 +135,12 @@ static void mix_cb(ma_device *dev, void *out, const void *in, ma_uint32 n) {
             cas(&v->state, V_PLAYING, V_FREE);
         }
     }
-    if (!live) return;
+    if (!live) {
+        g_quiet += n;
+        if (g_quiet >= IDLE_STOP_FRAMES && cas(&g_asked, 0, 1)) ma_event_signal(&g_idle_ev);
+        return;
+    }
+    g_quiet = 0;
     float vol = (float)__atomic_load_n(&g_volume, __ATOMIC_RELAXED) / 1000.0f;
     for (ma_uint32 j = 0; j < n; j++) {
         float x = o[j] * vol;
@@ -119,13 +149,71 @@ static void mix_cb(ma_device *dev, void *out, const void *in, ma_uint32 n) {
     __atomic_fetch_add(&g_frames, (int64_t)n, __ATOMIC_RELAXED);
 }
 
-/* Open and start the mixer's device once. It stays started: an idle callback
-   writes a buffer of zeros every period (~10 ms), which costs nothing
-   measurable, and a device that is already running answers play() in one
-   period instead of the tens of ms a WASAPI start takes. */
+static int any_voice(void) {
+    for (int i = 0; i < NVOICE; i++)
+        if (__atomic_load_n(&g_v[i].state, __ATOMIC_ACQUIRE) != V_FREE) return 1;
+    return 0;
+}
+
+/* Waits for the callback's "quiet" and stops the device. Lives as long as
+   the process: it sleeps on an event, costing nothing between stops. */
+static void stopper_loop(void) {
+    for (;;) {
+        ma_event_wait(&g_idle_ev);
+        ma_mutex_lock(&g_lock);
+        if (g_open > 0 && g_running && !any_voice()) {
+            ma_device_stop(&g_dev);      /* waits for a callback in flight */
+            g_running = 0;
+        }
+        __atomic_store_n(&g_asked, 0, __ATOMIC_RELEASE);
+        ma_mutex_unlock(&g_lock);
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI stopper_main(LPVOID p) { (void)p; stopper_loop(); return 0; }
+static int start_stopper(void) {
+    HANDLE h = CreateThread(NULL, 0, stopper_main, NULL, 0, NULL);
+    if (!h) return 0;
+    CloseHandle(h);
+    return 1;
+}
+#else
+static void *stopper_main(void *p) { (void)p; stopper_loop(); return NULL; }
+static int start_stopper(void) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, stopper_main, NULL) != 0) return 0;
+    pthread_detach(t);
+    return 1;
+}
+#endif
+
+static int sync_ready(void) {
+    if (g_sync) return 1;
+    if (ma_mutex_init(&g_lock) != MA_SUCCESS) return 0;
+    if (ma_event_init(&g_idle_ev) != MA_SUCCESS) { ma_mutex_uninit(&g_lock); return 0; }
+    if (!start_stopper()) { ma_event_uninit(&g_idle_ev); ma_mutex_uninit(&g_lock); return 0; }
+    g_sync = 1;
+    return 1;
+}
+
+/* Started, if open: after a voice was published. Vyto thread. */
+static void wake(void) {
+    ma_mutex_lock(&g_lock);
+    if (g_open > 0 && !g_running) {
+        g_quiet = 0;                     /* the callback is not running: safe */
+        __atomic_store_n(&g_asked, 0, __ATOMIC_RELEASE);
+        if (ma_device_start(&g_dev) == MA_SUCCESS) g_running = 1;
+    }
+    ma_mutex_unlock(&g_lock);
+}
+
+/* Open the mixer's device once, and start it; it stops itself after
+   IDLE_STOP_FRAMES of silence (see g_lock) and play() starts it again. */
 int vcue_open(void) {
     if (g_open != 0) return g_open > 0;
     g_open = -1;
+    if (!sync_ready()) return 0;
     ma_context *ctx = vaud_context();
     if (!ctx) return 0;
     ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
@@ -136,17 +224,33 @@ int vcue_open(void) {
     cfg.performanceProfile = ma_performance_profile_low_latency;
     if (ma_device_init(ctx, &cfg, &g_dev) != MA_SUCCESS) return 0;
     if (ma_device_start(&g_dev) != MA_SUCCESS) { ma_device_uninit(&g_dev); return 0; }
+    ma_mutex_lock(&g_lock);
+    g_quiet = 0;
+    g_running = 1;
     g_open = 1;
+    ma_mutex_unlock(&g_lock);
     return 1;
+}
+
+/* The device is started (not stopped for quiet). For tests. */
+int vcue_awake(void) {
+    if (!g_sync) return 0;
+    ma_mutex_lock(&g_lock);
+    int r = g_open > 0 && g_running;
+    ma_mutex_unlock(&g_lock);
+    return r;
 }
 
 /* Stop the device (waits for a callback in flight) and forget every voice.
    Clips stay valid; a later play() reopens. */
 void vcue_close(void) {
     if (g_open <= 0) { g_open = 0; return; }
+    ma_mutex_lock(&g_lock);
     ma_device_uninit(&g_dev);
     for (int i = 0; i < NVOICE; i++) g_v[i].state = V_FREE;
     g_open = 0;
+    g_running = 0;
+    ma_mutex_unlock(&g_lock);
 }
 
 /* Free every dropped clip no voice is playing. Vyto thread only. */
@@ -294,9 +398,10 @@ int vcue_play(void *h, int32_t gain_milli) {
         Voice *v = &g_v[i];
         if (v->clip == c && cas(&v->state, V_PLAYING, V_RESTART)) {
             __atomic_store_n(&v->gain, gain_milli, __ATOMIC_RELAXED);
+            wake();
             return 1;
         }
-        if (v->clip == c && __atomic_load_n(&v->state, __ATOMIC_ACQUIRE) == V_RESTART) return 1;
+        if (v->clip == c && __atomic_load_n(&v->state, __ATOMIC_ACQUIRE) == V_RESTART) { wake(); return 1; }
     }
     for (int i = 0; i < NVOICE; i++) {
         Voice *v = &g_v[i];
@@ -305,6 +410,7 @@ int vcue_play(void *h, int32_t gain_milli) {
         v->pos = 0;
         __atomic_store_n(&v->gain, gain_milli, __ATOMIC_RELAXED);
         __atomic_store_n(&v->state, V_PLAYING, __ATOMIC_RELEASE);
+        wake();
         return 1;
     }
     return 0;
