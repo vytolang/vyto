@@ -622,6 +622,17 @@ const SWEEP_INTERVAL_MS: int = 500;
 // Bytes requested per read. A short read means the socket is drained.
 const RECV_CHUNK: int = 4096;
 
+// A LINGERING CLOSE. A connection refused mid-request (431, 413, 400, 417, a
+// sink that said no) still has bytes coming in. Closing a socket with unread
+// input sends a reset, and on Windows a reset that reaches the client before
+// it read the error response throws the response away: the client sees
+// "connection reset" instead of 431. Found by 91_server's
+// cap_still_enforced_431 on Windows 7. So after an error response the server
+// sends FIN, then reads and discards until the client closes, at most
+// LINGER_MS and LINGER_BYTES, and only then closes (Apache and Go do the same).
+const LINGER_MS: int = 1000;
+const LINGER_BYTES: int = 1048576;
+
 // How many times one flush() will ask a source for bytes before returning to
 // the loop. A source that always has more must not starve the other
 // connections this worker is holding — the reactor is cooperative, so a
@@ -678,6 +689,8 @@ class Conn {
     head_cap: int;      // the most a request's head may take before its blank line
     served: int;
     deadline: int;      // monotonic ms; past this the connection is dropped
+    erred: bool;        // an error response went out: close by lingering
+    linger_left: int;   // > 0 while lingering: bytes still to discard at most
 
     // ---- streaming body state ---------------------------------------------
     //
@@ -759,6 +772,8 @@ class Conn {
         this.used = 0;
         this.served = 0;
         this.deadline = mono_ms() + L.recv_timeout_ms;
+        this.erred = false;
+        this.linger_left = 0;
         this.out = new StringBuilder(1024);
         this.out_off = 0;
         this.want_write = false;
@@ -2185,6 +2200,26 @@ export class Server {
         this.send_response(c, r, false);
     }
 
+    // The blocking path's lingering close (LINGER_MS): only when input is
+    // waiting unread, since this path serves one connection at a time.
+    fn linger_blocking(c: Socket) {
+        c.setNonBlocking(true);
+        let r = c.tryRecv(RECV_CHUNK);
+        c.setNonBlocking(false);
+        if (r.wouldBlock() || r.status <= 0) { return; }
+        if (!c.shutdownWrite()) { return; }
+        let left = LINGER_BYTES - r.data.len;
+        let until = mono_ms() + LINGER_MS;
+        while (left > 0) {
+            let wait = until - mono_ms();
+            if (wait <= 0) { break; }
+            c.setTimeoutMs(wait);
+            let more = c.recv(RECV_CHUNK);
+            if (more.len == 0) { break; }
+            left -= more.len;
+        }
+    }
+
     // Serve one accepted connection to completion, honouring keep-alive.
     fn serve_conn(c: Socket) {
         let L = this.limits;
@@ -2215,11 +2250,11 @@ export class Server {
                     scan += 1;
                 }
                 if (seen >= 0) { hdr_end = seen; break; }
-                if (used >= cap) { this.send_error(c, 431); return; }
+                if (used >= cap) { this.send_error(c, 431); this.linger_blocking(c); return; }
 
                 let chunk = c.recv(4096);
                 if (chunk.len == 0) { return; }          // EOF or timeout
-                if (used + chunk.len > cap) { this.send_error(c, 431); return; }
+                if (used + chunk.len > cap) { this.send_error(c, 431); this.linger_blocking(c); return; }
                 for (let k in 0..chunk.len) { raw[used + k] = chunk[k]; }
                 used += chunk.len;
             }
@@ -2227,7 +2262,7 @@ export class Server {
             let req = new ServerRequest(raw);
             req.peer_fd = c.fd as int;
             let bad = this.parse_head(raw, used, req);
-            if (bad != 0) { this.send_error(c, bad); return; }
+            if (bad != 0) { this.send_error(c, bad); this.linger_blocking(c); return; }
             let end_out = req.head_end;
 
             // Framing was settled in parse_head, for both paths, from one
@@ -2239,7 +2274,7 @@ export class Server {
             // before the body is awaited.
             if (req.hasHeader("Expect")) {
                 let ev = req.header("Expect").to_lower();
-                if (ev != "100-continue") { this.send_error(c, 417); return; }
+                if (ev != "100-continue") { this.send_error(c, 417); this.linger_blocking(c); return; }
                 if (req.version_minor == 1 && used < end_out + blen) {
                     c.sendText("HTTP/1.1 100 Continue\r\n\r\n");
                 }
@@ -2250,7 +2285,7 @@ export class Server {
                 // request stays one buffer and body() is a view like everything
                 // else. Past max_body_bytes it is 413 before any read; the
                 // buffer grows only for a body that is allowed.
-                if (blen > L.max_body_bytes) { this.send_error(c, 413); return; }
+                if (blen > L.max_body_bytes) { this.send_error(c, 413); this.linger_blocking(c); return; }
                 if (end_out + blen > raw.len) {
                     let nb = bytes(end_out + blen);
                     for (let k in 0..used) { nb[k] = raw[k]; }
@@ -2631,7 +2666,7 @@ export class Server {
         if (cn.stream_sink.on_chunk(chunk)) { return true; }
         let st = cn.stream_sink.reject_status;
         cn.abort_stream(ABORT_REJECTED);
-        this.send_error(cn.sock, st);
+        this.refuse(cn, st);
         return false;
     }
 
@@ -2681,7 +2716,7 @@ export class Server {
         if (!sink.on_end()) {
             let st = sink.reject_status;
             cn.abort_stream(ABORT_REJECTED);
-            this.send_error(cn.sock, st);
+            this.refuse(cn, st);
             return PUMP_DEAD;
         }
 
@@ -2712,7 +2747,7 @@ export class Server {
         cn.clear_stream();              // NOT abort: this one completed
         cn.used = 0;
         if (tail != null && tail.len > 0) {
-            if (!cn.reserve(tail.len)) { this.send_error(cn.sock, 431); return PUMP_DEAD; }
+            if (!cn.reserve(tail.len)) { this.refuse(cn, 431); return PUMP_DEAD; }
             for (let k in 0..tail.len) { cn.raw[k] = tail[k]; }
             cn.used = tail.len;
         }
@@ -2733,6 +2768,41 @@ export class Server {
     // Returns false to close. `out_blocked` is set when the connection still
     // has unsent output and needs POLL_WRITE.
     fn drive(cn: Conn, out_blocked: bool[]): bool {
+        if (cn.linger_left > 0) { return this.linger_step(cn); }
+        let alive = this.drive_open(cn, out_blocked);
+        if (alive || !cn.erred || cn.upgrade_cb != null) { return alive; }
+        return this.start_linger(cn);
+    }
+
+    // An error response was sent: refuse the rest of the request.
+    fn refuse(cn: Conn, code: int) {
+        cn.erred = true;
+        this.send_error(cn.sock, code);
+    }
+
+    // FIN out, then discard what the client still sends (LINGER_MS). False
+    // when there is no reason to wait: the connection closes now.
+    fn start_linger(cn: Conn): bool {
+        if (cn.hasPending()) { return false; }
+        if (!cn.sock.shutdownWrite()) { return false; }
+        cn.linger_left = LINGER_BYTES;
+        cn.deadline = mono_ms() + LINGER_MS;     // the sweep closes it then
+        return this.linger_step(cn);
+    }
+
+    // Lingering: read and drop. False at the client's close or the budget.
+    fn linger_step(cn: Conn): bool {
+        while (true) {
+            let r = cn.sock.tryRecv(RECV_CHUNK);
+            if (r.wouldBlock()) { return true; }
+            if (r.status <= 0) { return false; }
+            cn.linger_left -= r.data.len;
+            if (cn.linger_left <= 0) { return false; }
+        }
+        return false;
+    }
+
+    fn drive_open(cn: Conn, out_blocked: bool[]): bool {
         let L = this.limits;
         out_blocked[0] = false;
 
@@ -2779,10 +2849,10 @@ export class Server {
                 // A head still without its blank line is held to the head's
                 // cap, not the body's: the scan runs only past that size.
                 if (cn.used + r.data.len > cn.head_cap && find_head_end(cn.raw, cn.used) < 0) {
-                    this.send_error(cn.sock, 431);
+                    this.refuse(cn, 431);
                     return false;
                 }
-                if (!cn.reserve(cn.used + r.data.len)) { this.send_error(cn.sock, 413); return false; }
+                if (!cn.reserve(cn.used + r.data.len)) { this.refuse(cn, 413); return false; }
                 for (let k in 0..r.data.len) { cn.raw[cn.used + k] = r.data[k]; }
                 cn.used += r.data.len;
                 cn.deadline = mono_ms() + L.recv_timeout_ms;
@@ -2797,7 +2867,7 @@ export class Server {
                 let req = new ServerRequest(cn.raw);
                 req.peer_fd = cn.sock.fd as int;
                 let bad = this.parse_head(cn.raw, cn.used, req);
-                if (bad != 0) { this.send_error(cn.sock, bad); return false; }
+                if (bad != 0) { this.refuse(cn, bad); return false; }
 
                 // Framing was settled in parse_head — duplicate and conflicting
                 // Content-Length, TE+CL, and unknown transfer codings are all
@@ -2818,7 +2888,7 @@ export class Server {
                 if (!cn.expect_sent && req.hasHeader("Expect")) {
                     let ev = req.header("Expect").to_lower();
                     if (ev != "100-continue") {
-                        this.send_error(cn.sock, 417); return false;
+                        this.refuse(cn, 417); return false;
                     }
                     if (req.version_minor == 1 && cn.used < end_out + blen) {
                         cn.expect_sent = true;
@@ -2874,12 +2944,12 @@ export class Server {
                 // know this yet — see the note there. Re-checking is what stops
                 // registering a sink from silently raising the limit for every
                 // route that does not use one.
-                if (blen > L.max_body_bytes) { this.send_error(cn.sock, 413); return false; }
+                if (blen > L.max_body_bytes) { this.refuse(cn, 413); return false; }
 
                 // Growing here replaces cn.raw, so the request's view — taken
                 // before the body length was known — has to be re-pointed at
                 // the new buffer or every accessor reads the old one.
-                if (!cn.reserve(end_out + blen)) { this.send_error(cn.sock, 413); return false; }
+                if (!cn.reserve(end_out + blen)) { this.refuse(cn, 413); return false; }
                 req.raw = cn.raw;
                 // Body not fully arrived: wait for more, do not block.
                 if (cn.used < end_out + blen) { break; }

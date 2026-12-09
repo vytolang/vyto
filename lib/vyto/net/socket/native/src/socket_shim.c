@@ -419,6 +419,16 @@ int vsock_set_reuseport(int fd, int on) {
 }
 void vsock_close(int fd) { if (fd >= 0) vs_closesocket(VS_FD(fd)); }
 
+/* Send FIN, keep reading: the first half of a lingering close. */
+int vsock_shutdown_wr(int fd) {
+    if (fd < 0) return -1;
+#ifdef _WIN32
+    return shutdown(VS_FD(fd), SD_SEND);
+#else
+    return shutdown(fd, SHUT_WR);
+#endif
+}
+
 /* ---- non-blocking (async) --------------------------------------------------
 
    The blocking send/recv above return -1 on any error, so a would-block is
