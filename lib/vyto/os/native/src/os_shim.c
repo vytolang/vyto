@@ -23,6 +23,7 @@
 #include <pwd.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <sys/statvfs.h>
 #endif
 
 #ifdef _WIN32
@@ -301,6 +302,37 @@ int os_cpucount(void) {
     return n > 0 ? (int)n : 1;
 }
 #endif
+/* Bytes free to this user on the drive holding the directory `path`, and
+   the machine's physical memory; -1 when it cannot be read. int64_t, never
+   long: long is 32 bits on Windows. */
+#ifdef _WIN32
+int64_t os_disk_free(const char *path) {
+    VtWBuf w;
+    ULARGE_INTEGER avail;
+    vt_wbuf_from(&w, path);
+    BOOL ok = GetDiskFreeSpaceExW(w.p, &avail, NULL, NULL);
+    vt_wbuf_free(&w);
+    return ok ? (int64_t)avail.QuadPart : -1;
+}
+int64_t os_mem_total(void) {
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) ? (int64_t)m.ullTotalPhys : -1;
+}
+#else
+int64_t os_disk_free(const char *path) {
+    struct statvfs s;
+    if (statvfs(path, &s) != 0) return -1;
+    return (int64_t)s.f_bavail * (int64_t)s.f_frsize;
+}
+int64_t os_mem_total(void) {
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long size = sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || size <= 0) return -1;
+    return (int64_t)pages * (int64_t)size;
+}
+#endif
+
 void os_exit(int code) { exit(code); }
 
 const char *os_platform(void) {
