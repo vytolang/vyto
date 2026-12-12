@@ -405,6 +405,35 @@ worker's other connections; past the deadline the requesting connection is
 dropped too, and the work is thrown away. Move anything that long off the
 request path.
 
+### Copying a live SQLite database: the online backup, not `VACUUM INTO`
+
+```vyto
+import { sqliteBackup, SqliteBackup, BACKUP_MORE } from "vyto/db/sqlite";
+
+let err = sqliteBackup("app.db", "copies/app-monday.db");   // "" = done
+```
+
+`VACUUM INTO` rebuilds every table and index into the new file. That costs
+the same as a file copy while the database fits in memory, and collapses once
+it does not: measured at **64 s for 1.7 GB and 1 h 44 min for 5 GB** on a
+7.6 GB laptop with a spinning disk. `sqliteBackup` copies pages in file order
+through SQLite's online backup API, and took **3 min 2 s on the same 5 GB
+file**, the pace of a plain copy.
+
+The source is opened by path on its own connection, so the copy can run in a
+child process or beside a connection that is busy with something else. The
+copy is one consistent snapshot even while others write.
+
+`SqliteBackup` steps in chunks for progress (`step(n)`, `remaining()`,
+`total()`, then `finish()`), with one trap: **when another connection writes
+the source between two steps, SQLite starts the copy over.** Beside a busy
+writer, chunked steps may never finish; `step(-1)` copies everything under one
+read transaction and always does. To show progress for a one-pass copy, watch
+the size of the file being written.
+
+A copy stopped early is an error from `finish()`, never a quiet partial file,
+but the partial file is left on disk for the caller to delete.
+
 ## SQLite is vendored, and why
 
 `native/src/sqlite3/` holds the upstream amalgamation, committed. The tree's
@@ -572,6 +601,11 @@ reverse of column order, a stored generated column sitting *between* two
 ordinary ones, an implicit foreign-key target, a partial index, a `DESC` index
 column, `WITHOUT ROWID` and `STRICT` tables, and a table called `odd-name` that
 `quoteIdent` would abort on.
+
+`tests/unit/sqlite_backup.vt` (`make test-dev`) — 17 assertions on the online
+backup: a stepped copy, a write between steps (the copy restarts and holds it),
+a bad destination, a missing source that must not be created, and a copy
+stopped early that must be reported.
 
 `examples/103_db.vt` — 55 assertions, in the golden suite. It runs entirely
 against `:memory:`, so it touches no filesystem and leaves nothing behind. The

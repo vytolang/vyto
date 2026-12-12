@@ -42,6 +42,11 @@
 #define VDB_STEP_DONE 1
 #define VDB_STEP_ERR  2
 
+/* Online backup step outcomes, mirroring BACKUP_* in sqlite.vt. */
+#define VDB_BACKUP_MORE 0
+#define VDB_BACKUP_DONE 1
+#define VDB_BACKUP_ERR  2
+
 #ifdef VT_NO_LIBC
 /* Freestanding: SQLite needs stdio, malloc and a filesystem, so there is
  * nothing to degrade to. Every entry point keeps its symbol — so a program that
@@ -80,6 +85,13 @@ void       vdb_interrupt(void *db)                  { (void)db; }
 int        vdb_set_cancel_fd(void *db, int fd)      { (void)db; (void)fd; return -1; }
 int        vdb_cancel_pending(void *db)             { (void)db; return 0; }
 void       vdb_clear_cancel(void *db)               { (void)db; }
+void      *vdb_backup_open(const char *s, const char *d) { (void)s; (void)d; return 0; }
+int        vdb_backup_step(void *b, int pages)      { (void)b; (void)pages; return VDB_BACKUP_ERR; }
+int        vdb_backup_remaining(void *b)            { (void)b; return 0; }
+int        vdb_backup_pagecount(void *b)            { (void)b; return 0; }
+int        vdb_backup_finish(void *b)               { (void)b; return VDB_ERR_UNSUPPORTED; }
+long long  vdb_backup_errmsg(void *b, char *o, long long c) { (void)b; (void)o; (void)c; return 0; }
+void       vdb_backup_free(void *b)                 { (void)b; }
 
 #else
 
@@ -475,6 +487,122 @@ int vdb_cancel_pending(void *db) {
 void vdb_clear_cancel(void *db) {
     vdb_cancel *c = vdb_cancel_find(db);
     if (c) c->flagged = 0;
+}
+
+/* ---- online backup -------------------------------------------------------
+ *
+ * sqlite3_backup_* copies a database page by page, in file order, into another
+ * file. Unlike VACUUM INTO it rebuilds nothing, so its pace is that of a plain
+ * file copy however large the database is, and the copy is a consistent
+ * snapshot taken while other connections keep writing (WAL) or reading.
+ *
+ * The source is opened here by path, on its own connection, rather than taken
+ * from a live one: a backup is usually long, belongs in another process or at
+ * least off the connection doing work, and its handle then owns everything it
+ * needs. Both connections are closed by vdb_backup_free.
+ *
+ * Restart rule, from SQLite: when ANOTHER connection writes the source between
+ * two steps, the next step starts again from page 1. A caller that steps in
+ * chunks beside a busy writer may never finish; step(-1) copies everything in
+ * one call under one read transaction and cannot be restarted. */
+
+#include <stdlib.h>
+
+typedef struct {
+    sqlite3 *src;
+    sqlite3 *dst;
+    sqlite3_backup *b;
+    int rc;          /* the last SQLite result: SQLITE_OK while all is well */
+    int done;
+    int finished;
+    char msg[512];   /* the first error's text, kept past the handles closing */
+} vdb_backup;
+
+static void vdb_backup_fail(vdb_backup *h, sqlite3 *from, int rc) {
+    if (h->rc != SQLITE_OK && h->msg[0]) return;
+    h->rc = rc;
+    const char *m = from ? sqlite3_errmsg(from) : sqlite3_errstr(rc);
+    if (!m || !m[0]) m = sqlite3_errstr(rc);
+    vdb_fill(h->msg, (long long)sizeof h->msg, m, (long long)strlen(m));
+}
+
+/* Never NULL except when out of memory: a failure to open either file is
+ * carried in the handle, so the caller can read why. */
+void *vdb_backup_open(const char *src_path, const char *dst_path) {
+    vdb_backup *h = (vdb_backup *)calloc(1, sizeof *h);
+    if (!h) return 0;
+    h->rc = SQLITE_OK;
+    /* read-write, never create: a read-only open of a WAL database fails when
+     * its -shm cannot be made, and the backup never writes the source */
+    int rc = sqlite3_open_v2(src_path, &h->src, SQLITE_OPEN_READWRITE, 0);
+    if (rc != SQLITE_OK) { vdb_backup_fail(h, h->src, rc); return h; }
+    sqlite3_busy_timeout(h->src, 5000);
+    rc = sqlite3_open_v2(dst_path, &h->dst, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 0);
+    if (rc != SQLITE_OK) { vdb_backup_fail(h, h->dst, rc); return h; }
+    sqlite3_busy_timeout(h->dst, 5000);
+    h->b = sqlite3_backup_init(h->dst, "main", h->src, "main");
+    if (!h->b) vdb_backup_fail(h, h->dst, sqlite3_errcode(h->dst));
+    return h;
+}
+
+/* pages < 0 copies the rest in one call. BUSY and LOCKED are not failures:
+ * the step is simply tried again by the next call. */
+int vdb_backup_step(void *p, int pages) {
+    vdb_backup *h = (vdb_backup *)p;
+    if (!h || !h->b || h->rc != SQLITE_OK) return VDB_BACKUP_ERR;
+    if (h->done) return VDB_BACKUP_DONE;
+    int rc = sqlite3_backup_step(h->b, pages);
+    if (rc == SQLITE_DONE) { h->done = 1; return VDB_BACKUP_DONE; }
+    if (rc == SQLITE_OK || rc == SQLITE_BUSY || rc == SQLITE_LOCKED) return VDB_BACKUP_MORE;
+    vdb_backup_fail(h, h->dst, rc);
+    return VDB_BACKUP_ERR;
+}
+
+/* Both are as of the last step; 0 before the first. */
+int vdb_backup_remaining(void *p) {
+    vdb_backup *h = (vdb_backup *)p;
+    return (h && h->b) ? sqlite3_backup_remaining(h->b) : 0;
+}
+
+int vdb_backup_pagecount(void *p) {
+    vdb_backup *h = (vdb_backup *)p;
+    return (h && h->b) ? sqlite3_backup_pagecount(h->b) : 0;
+}
+
+/* Ends the backup (idempotent) and gives the outcome as a VDB_ERR_* class.
+ * A backup finished before it was done leaves a partial destination: the
+ * caller deletes it. */
+int vdb_backup_finish(void *p) {
+    vdb_backup *h = (vdb_backup *)p;
+    if (!h) return VDB_ERR_MISUSE;
+    if (!h->finished) {
+        h->finished = 1;
+        if (h->b) {
+            int rc = sqlite3_backup_finish(h->b);
+            h->b = 0;
+            if (rc != SQLITE_OK) vdb_backup_fail(h, h->dst, rc);
+        }
+        if (h->rc == SQLITE_OK && !h->done) {
+            h->rc = SQLITE_ABORT;
+            vdb_fill(h->msg, (long long)sizeof h->msg, "backup stopped before it was done", 33);
+        }
+    }
+    return vdb_map_err(h->rc);
+}
+
+long long vdb_backup_errmsg(void *p, char *out, long long cap) {
+    vdb_backup *h = (vdb_backup *)p;
+    if (!h || h->rc == SQLITE_OK) return vdb_fill(out, cap, "", 0);
+    return vdb_fill(out, cap, h->msg, (long long)strlen(h->msg));
+}
+
+void vdb_backup_free(void *p) {
+    vdb_backup *h = (vdb_backup *)p;
+    if (!h) return;
+    vdb_backup_finish(h);
+    if (h->dst) sqlite3_close_v2(h->dst);
+    if (h->src) sqlite3_close_v2(h->src);
+    free(h);
 }
 
 #endif /* VT_NO_LIBC */

@@ -67,6 +67,13 @@ extern "C" {
     fn vdb_set_cancel_fd(db: rawptr, fd: i32): i32;
     fn vdb_cancel_pending(db: rawptr): i32;
     fn vdb_clear_cancel(db: rawptr);
+    fn vdb_backup_open(src: cstring, dst: cstring): rawptr;
+    fn vdb_backup_step(b: rawptr, pages: i32): i32;
+    fn vdb_backup_remaining(b: rawptr): i32;
+    fn vdb_backup_pagecount(b: rawptr): i32;
+    fn vdb_backup_finish(b: rawptr): i32;
+    fn vdb_backup_errmsg(b: rawptr, out: cstring, cap: i64): i64;
+    fn vdb_backup_free(b: rawptr);
 }
 
 // Two-pass read of a buffer-filling shim call: ask, and if the answer did not
@@ -483,3 +490,79 @@ export fn sqlite(path: string): SqliteDriver { return new SqliteDriver(path); }
 // A private in-memory database, discarded when the connection closes. What
 // tests want: no file, no path in the output, nothing to clean up.
 export fn sqliteMemory(): SqliteDriver { return new SqliteDriver(":memory:"); }
+
+// ── Online backup ───────────────────────────────────────────────────────────
+//
+//     let err = sqliteBackup("app.db", "copies/app-monday.db");   // "" = done
+//
+// A page-by-page copy of a database file into another, through SQLite's
+// online backup API. It rebuilds nothing, so it runs at the pace of a plain
+// file copy however large the database is (VACUUM INTO re-sorts every index
+// and slows sharply once the file outgrows memory), and the copy is one
+// consistent snapshot even while other connections write the source.
+//
+// The source is opened by path on its own connection, which is what lets the
+// copy run in another process, or beside a connection busy with other work.
+//
+// Stepping in chunks gives progress, but when another connection writes the
+// source between two steps SQLite starts the copy again from the beginning:
+// beside a busy writer, step(-1) is the one that always finishes.
+export const BACKUP_MORE: int = 0;   // more pages to copy
+export const BACKUP_DONE: int = 1;   // the copy is complete
+export const BACKUP_ERR:  int = 2;   // failed: finish() says why
+
+export class SqliteBackup {
+    h: rawptr;
+    err: string;
+
+    fn init(src: string, dst: string) {
+        this.h = vdb_backup_open(src.cstr(), dst.cstr());
+        this.err = "";
+        if (this.h == null) { this.err = "out of memory starting a backup of " + src; }
+    }
+
+    // Copy up to `pages` more pages (-1: all the rest). BACKUP_MORE, _DONE or _ERR.
+    fn step(pages: int): int {
+        if (this.h == null) { return BACKUP_ERR; }
+        return vdb_backup_step(this.h, pages as i32) as int;
+    }
+
+    // Pages still to copy, and the source's size in pages, as of the last step.
+    fn remaining(): int {
+        if (this.h == null) { return 0; }
+        return vdb_backup_remaining(this.h) as int;
+    }
+    fn total(): int {
+        if (this.h == null) { return 0; }
+        return vdb_backup_pagecount(this.h) as int;
+    }
+
+    // End the backup and close both files: "" when the copy is complete, else
+    // why not. A backup finished early leaves a partial file, which is the
+    // caller's to delete. Idempotent.
+    fn finish(): string {
+        if (this.h == null) { return this.err; }
+        vdb_backup_finish(this.h);
+        let cap = 512;
+        let buf = bytes(cap);
+        let n = vdb_backup_errmsg(this.h, buf as cstring, cap as i64) as int;
+        if (n >= cap) {
+            cap = n + 1;
+            buf = bytes(cap);
+            n = vdb_backup_errmsg(this.h, buf as cstring, cap as i64) as int;
+        }
+        if (n > 0) { this.err = strbytes(buf, n); }
+        vdb_backup_free(this.h);
+        this.h = null;
+        return this.err;
+    }
+
+    deinit { this.finish(); }
+}
+
+// The whole copy in one call: "" when done, else why not.
+export fn sqliteBackup(src: string, dst: string): string {
+    let b = new SqliteBackup(src, dst);
+    b.step(-1);
+    return b.finish();
+}

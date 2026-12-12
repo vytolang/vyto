@@ -1,0 +1,97 @@
+// tests/unit/sqlite_backup.vt — vyto/db/sqlite's online backup.
+//
+// What matters about a backup is not its bytes but that the copy is the
+// database: it opens, holds every row, and is one consistent snapshot even
+// when another connection writes the source between steps. And a failure has
+// to be said, never left looking like a finished copy.
+import { suite } from "vyto/dev/test";
+import { exitWith } from "vyto/dev/test/exit";
+import { Db, dbInt, dbText } from "vyto/db";
+import { sqlite, sqliteBackup, SqliteBackup, BACKUP_MORE, BACKUP_DONE, BACKUP_ERR } from "vyto/db/sqlite";
+import { file_remove, file_exists, file_mkdirs } from "vyto/io/file";
+
+const DIR: string = "tests/tmp/sqlite_backup";
+
+fn path(n: string): string { return DIR + "/" + n; }
+
+fn fresh(n: string): string {
+    let p = path(n);
+    file_remove(p);
+    file_remove(p + "-wal");
+    file_remove(p + "-shm");
+    return p;
+}
+
+fn count(p: string): int {
+    let db = new Db(sqlite(p).create(false));
+    if (!db.ok()) { return -1; }
+    let n = db.raw("SELECT count(*) AS n FROM t", []).first().getInt("n");
+    db.close();
+    return n;
+}
+
+fn main() {
+    let t = suite("sqlite_backup");
+    file_mkdirs(DIR);
+
+    // a source big enough to take many pages: 2000 rows of ~1 KB
+    let src = fresh("src.db");
+    let db = new Db(sqlite(src).wal(true));
+    db.execRaw("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
+    db.execRaw("BEGIN");
+    for (let i in 0..2000) {
+        db.raw("INSERT INTO t (id, body) VALUES (?, ?)", [dbInt(i), dbText("x".repeat(1000))]);
+    }
+    db.execRaw("COMMIT");
+
+    t.section("one call");
+    let one = fresh("one.db");
+    t.eq("one_call_ok", sqliteBackup(src, one), "");
+    t.eqInt("one_call_rows", count(one), 2000);
+
+    t.section("stepped, with progress");
+    let stepped = fresh("stepped.db");
+    let b = new SqliteBackup(src, stepped);
+    let steps = 0;
+    let rc = b.step(64);
+    let total = b.total();
+    while (rc == BACKUP_MORE) {
+        steps += 1;
+        rc = b.step(64);
+    }
+    t.eqInt("stepped_done", rc, BACKUP_DONE);
+    t.ok("stepped_many_steps", steps > 5);
+    t.ok("stepped_total_pages", total > 500);
+    t.eqInt("stepped_nothing_left", b.remaining(), 0);
+    t.eq("stepped_finish_ok", b.finish(), "");
+    t.eqInt("stepped_rows", count(stepped), 2000);
+
+    // another connection writes between steps: the copy restarts and still
+    // ends as one snapshot holding the write
+    t.section("a write between steps");
+    let mid = fresh("mid.db");
+    let bm = new SqliteBackup(src, mid);
+    bm.step(16);
+    db.raw("INSERT INTO t (id, body) VALUES (?, ?)", [dbInt(5000), dbText("late")]);
+    let rm = BACKUP_MORE;
+    while (rm == BACKUP_MORE) { rm = bm.step(-1); }
+    t.eqInt("mid_done", rm, BACKUP_DONE);
+    t.eq("mid_finish_ok", bm.finish(), "");
+    t.eqInt("mid_rows_include_the_write", count(mid), 2001);
+
+    t.section("failures are said");
+    let bad = new SqliteBackup(src, DIR + "/no/such/dir/x.db");
+    t.eqInt("bad_dest_step", bad.step(-1), BACKUP_ERR);
+    t.ok("bad_dest_reason", bad.finish() != "");
+    t.ok("missing_source", sqliteBackup(path("missing.db"), fresh("m.db")) != "");
+    t.ok("missing_source_not_created", !file_exists(path("missing.db")));
+
+    let early = fresh("early.db");
+    let be = new SqliteBackup(src, early);
+    be.step(4);
+    t.ok("stopped_early_is_an_error", be.finish() != "");
+    t.eq("finish_is_idempotent", be.finish(), "backup stopped before it was done");
+
+    db.close();
+    exitWith(t.done());
+}
