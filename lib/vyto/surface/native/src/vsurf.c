@@ -2974,8 +2974,34 @@ int vs_capture(unsigned long win, int *out, int cap, int *w, int *h) {
         return total;
     }
 
-    XImage *im = XGetImage(dpy, (Window)win, 0, 0,
-                           (unsigned)a.width, (unsigned)a.height,
+    /* XGetImage on a window is BadMatch when the rectangle extends past the
+       screen, so a window dragged partly off the monitor, or taller than it,
+       read back nothing at all. Read the part that is on screen; the rest
+       has no pixels to give and stays black. */
+    int n = total < cap ? total : cap;
+    for (int i = 0; i < n; i++) out[i] = 0;
+    int rx = 0, ry = 0;
+    Window child;
+    XWindowAttributes ra;
+    if (!XTranslateCoordinates(dpy, (Window)win, a.root, 0, 0, &rx, &ry, &child) ||
+        !XGetWindowAttributes(dpy, a.root, &ra) || vs_cap_failed) {
+        XSetErrorHandler(prev);
+        XCloseDisplay(dpy);
+        return 0;
+    }
+    int x0 = rx < 0 ? -rx : 0;
+    int y0 = ry < 0 ? -ry : 0;
+    int x1 = ra.width - rx < a.width ? ra.width - rx : a.width;
+    int y1 = ra.height - ry < a.height ? ra.height - ry : a.height;
+    if (x1 <= x0 || y1 <= y0) {
+        /* wholly off screen: nothing to read */
+        XSetErrorHandler(prev);
+        XCloseDisplay(dpy);
+        return 0;
+    }
+
+    XImage *im = XGetImage(dpy, (Window)win, x0, y0,
+                           (unsigned)(x1 - x0), (unsigned)(y1 - y0),
                            AllPlanes, ZPixmap);
     if (!im || vs_cap_failed) {
         if (im) XDestroyImage(im);
@@ -2984,27 +3010,18 @@ int vs_capture(unsigned long win, int *out, int cap, int *w, int *h) {
         return 0;
     }
 
-    int n = total < cap ? total : cap;
     /* Fast path for the ordinary 24/32-bit little-endian visual; XGetPixel
        otherwise, which is correct everywhere but goes through Xlib per pixel. */
-    if (im->bits_per_pixel == 32 && im->byte_order == LSBFirst &&
-        im->red_mask == 0xFF0000 && im->green_mask == 0x00FF00 &&
-        im->blue_mask == 0x0000FF) {
-        for (int y = 0; y < a.height; y++) {
-            const uint32_t *row = (const uint32_t *)(im->data + (long)y * im->bytes_per_line);
-            for (int x = 0; x < a.width; x++) {
-                int i = y * a.width + x;
-                if (i >= n) break;
-                out[i] = (int)(row[x] & 0xFFFFFF);
-            }
+    int fast = im->bits_per_pixel == 32 && im->byte_order == LSBFirst &&
+               im->red_mask == 0xFF0000 && im->green_mask == 0x00FF00 &&
+               im->blue_mask == 0x0000FF;
+    for (int y = y0; y < y1; y++) {
+        const uint32_t *row = (const uint32_t *)(im->data + (long)(y - y0) * im->bytes_per_line);
+        for (int x = x0; x < x1; x++) {
+            int i = y * a.width + x;
+            if (i >= n) break;
+            out[i] = fast ? (int)(row[x - x0] & 0xFFFFFF) : (int)(XGetPixel(im, x - x0, y - y0) & 0xFFFFFF);
         }
-    } else {
-        for (int y = 0; y < a.height; y++)
-            for (int x = 0; x < a.width; x++) {
-                int i = y * a.width + x;
-                if (i >= n) break;
-                out[i] = (int)(XGetPixel(im, x, y) & 0xFFFFFF);
-            }
     }
     XDestroyImage(im);
     XSetErrorHandler(prev);
