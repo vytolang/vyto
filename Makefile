@@ -22,7 +22,7 @@ vytobind: src/vytobind.c src/util.c src/util.h
 vytopack: vytoc $(wildcard src/vytopack/*.vt)
 	./vytoc build src/vytopack/vytopack.vt -o $@ --modpath src --release
 
-.PHONY: all test test-charts test-mobile test-win test-wine test-desktop test-print test-pack test-dev clean clean-cache
+.PHONY: all test test-charts test-mobile test-win test-wine test-desktop test-print test-pack test-dev test-skill clean clean-cache
 
 test: vytoc vytobind
 	./tests/run_tests.sh
@@ -73,6 +73,11 @@ test-desktop: vytoc
 # lpadmin, socat), and the winspool arm under Wine. SKIPs what is missing.
 test-print: vytoc
 	sh tests/run_tests_print.sh
+
+# Build every complete program in the AI-agent skill (tools/skill/vyto/*.md),
+# so the skill cannot drift from the language. Built, not run.
+test-skill: vytoc
+	sh tools/skill/check.sh
 
 # Every .vyto-cache in the tree, including apps/* which `clean` does not cover
 # and the shared object cache at the repo root (also a .vyto-cache, so the same

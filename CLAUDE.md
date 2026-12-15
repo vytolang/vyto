@@ -31,7 +31,7 @@ make test-desktop     # vyto/desktop vs the real zenity/kdialog on Xvfb (xdotool
 make clean-cache      # remove every .vyto-cache in the tree
 ```
 
-**`make test` is not the whole suite.** Seven targets are split out of it, so a
+**`make test` is not the whole suite.** These targets are split out of it, so a
 green `make test` says nothing about what they cover — run the matching one
 after touching its area, and all of them before a release:
 
@@ -44,6 +44,7 @@ after touching its area, and all of them before a release:
 | `test-win` | the windows-x64 portable slice | only *stages* into `tests/tmp/win-x64`; runs nothing. Copy it to a Windows box to execute |
 | `test-wine` | the same slice, run under Wine | Wine is not Windows 7: a fast first check, not the check of record. Prefix in `~/.cache/vyto/wineprefix` |
 | `test-desktop` | `vyto/desktop` against the real zenity/kdialog, each dialog answered by xdotool on Xvfb | needs Xvfb + xdotool + a dialog program and takes ~40 s. `make test` covers the exact argv with a fake |
+| `test-skill` | every complete program in the AI-agent skill, `tools/skill/vyto/` | builds 13 programs, including UI and network ones. Run it after changing the skill or any API it shows |
 
 `test-pack`'s rejection cases are the ones worth knowing about: they assert the
 refusal *reason*, not merely that the command failed, because fault injection

@@ -1,0 +1,104 @@
+# Standard library map
+
+Import paths are `vyto/<path>`. A directory import (`vyto/ui`, `vyto/db`)
+resolves to the file of the same name inside it. To see a module's API, run
+`grep -n '^export' lib/vyto/<path>.vt` and read the header comment. Many
+packages have a README.md beside them.
+
+**Builtins need no import:** `print panic str bytes strbytes readfile
+readlines listdir isdir writefile appendfile args is_release byte_comp cthunk`.
+
+## Text and formats
+
+| Need | Import | Notes |
+|---|---|---|
+| Build a string in a loop | `vyto/util/text` | `stringBuilder(cap)`, `.append/.appendInt/.toString()`. Also `charCount`, `strip_prefix`, `equals_ignore_case` |
+| printf-style / number formatting | `vyto/util/fmt` | `fixed(x, 2)`, `hex(n)`, `pad`, `commas`. Use them inside a template hole |
+| Parse numbers without panicking | `vyto/util/parse` | `parse_int(s, out)`, where `out: int[]` holds the result |
+| Validate user input | `vyto/validator` | `v.check(s).asInt().between(1, 99)` |
+| Regex (PCRE2, vendored) | `vyto/regex` | `rx_test`, `rx_find_all`, `rx_replace_all`, `Regex`. Use `rx_quote` on user text |
+| Unicode-correct text | `vyto/intl/unicode` | graphemes, case folding, normalization |
+| JSON | `vyto/util/json` | `json_parse` → `JsonValue` (`.get/.at/.asInt/.asString/.isNull`), `jobj/jarr/jstr/jint` + `.stringify()` |
+| CSV, XML, TOML, INI | `vyto/util/csv`, `/xml`, `/toml`, `/ini` | TOML and INI parse into the JSON tree |
+| HTML escaping / generation | `vyto/util/html` | Apps escape by hand with `StringBuilder` for speed |
+| Markdown → HTML | `vyto/util/markdown` | |
+| URL parse / encode | `vyto/util/url` | |
+| MIME, base64, multipart | `vyto/util/mime` | |
+| UUID v4/v7 | `vyto/util/uuid` | |
+| Logging | `vyto/util/log` | levelled, JSON-lines sink |
+| Sorting helpers | `vyto/util/sort` | `str_cmp(a, b)` for string order |
+| i18n: numbers, dates, plurals | `vyto/intl` | ICU; binaries must be built (`native/build-*.sh`) |
+
+## Files, OS, time, processes
+
+| Need | Import | Notes |
+|---|---|---|
+| Whole-file read/write | builtins | `readfile` **panics** on a bad path; `writefile` returns `false` |
+| Handles, buffered I/O, paths | `vyto/io/file` | `file_exists`, `dir_readable`, `file_mkdirs`, `path_join`, `bufReader`, `bufWriter`, `file_open` |
+| Huge files, zero-copy | `vyto/mmap` | `byte[]` views; `vyto/mmap/decode` reads numbers out |
+| App data folders (assets/conf) | `vyto/asset` | also embedded assets via `vytoc --with-assets` |
+| Env, cwd, exit, run a command | `vyto/os` | `getenv`, `getenvOr`, `exit`, `run`, `capture`, `runArgs`, `homeDir`, `platform`, `cpuCount` |
+| Clocks, sleep, stopwatch | `vyto/util/time` | `monoMs` (from boot), `unixSec`, `sleepMs`, `Timer` |
+| Calendar dates | `vyto/util/date` | |
+| CLI flags and subcommands | `vyto/cli` | `new Cli(name, about)`, `.flag/.option/.intOption/.positional`, `parse(args())`. `vyto/cli/ask` prompts |
+| One poll loop (fds + timers) | `vyto/os/reactor` | |
+| CPU parallelism | `vyto/os/worker` | pre-forked worker pool. There are no threads in the language |
+| Terminal: raw keys, ANSI | `vyto/terminal`, `/ansi`, `/prompt` | restore the terminal from panic and Ctrl+C too |
+
+## Data and maths
+
+| Need | Import | Notes |
+|---|---|---|
+| Deque, heap, LRU, ring, bitset, any-key hash map/set, slab | `vyto/coll/<name>` | `Map` only takes string keys; `HashMap<K, V>` takes any |
+| Trie, DSU, Fenwick, segment tree, Bloom, graph, skiplist, intervals | `vyto/ds/<name>` | backed by flat arrays |
+| Columnar tables (CSV/NDJSON, groupby, join) | `vyto/data/frame` | `loadCsv(path, header)`. The pattern to copy for bulk data |
+| Math, stats, matrices, RNG | `vyto/math`, `/stats`, `/algebra`, `/random`, `/securerandom` | |
+| Fast non-crypto hash, checksums | `vyto/hash` | |
+| Hashing, AEAD, KDF / passwords / P-256 / TLS | `vyto/crypto`, `/argon2`, `/ecc`, `/openssl` | |
+| Compression (zlib, vendored) | `vyto/compress` | DEFLATE, zlib, gzip |
+| Geometry values, 2D paths | `vyto/geom`, `vyto/geom/path` | |
+| Geodesy, GeoJSON, tiles | `vyto/geo` | |
+| Reactive signals | `vyto/reactive` | `sig_int(rt, 0)`, and `win.watch(...)` in the UI |
+
+## Databases and network
+
+| Need | Import | Notes |
+|---|---|---|
+| SQL, any engine | `vyto/db` | `new Db(driver)`, `select/insert/update/deleteFrom` builders, `db.raw(sql, params)`, `db.begin()` |
+| SQLite (vendored) | `vyto/db/sqlite` | `sqlite(path)`, `sqliteMemory()`, `sqliteBackup` |
+| PostgreSQL / MySQL | `vyto/db/pgsql`, `vyto/db/mysql` | pure-Vyto wire protocols |
+| DDL | `vyto/db/schema` (re-exported by `vyto/db`) | `table("t").ifNotExists()`, `.id()`, `.text()` |
+| HTTP client | `vyto/net/http` | `http_get(url).header(k, v).send()` → `.status() .ok() .text() .json()`. Uses system libcurl on Linux/macOS. **Android: `vyto/mobile/android/net`** |
+| HTTP server | `vyto/net/server` | `server(port)`, `.get/.post("/x/:id", (req, res) => ...)`, `.run()` |
+| TCP/UDP sockets | `vyto/net/socket` | |
+| WebSocket client | `vyto/net/websocket` | |
+| Interfaces, Wi-Fi, raw frames | `vyto/net/link`, `/wifi`, `/raw` | Linux |
+
+## UI and media
+
+| Need | Import | Notes |
+|---|---|---|
+| Widgets, layout, windows | `vyto/ui` | `Window`, `Column`, `Row`, `Label`, `Button`, `TextField`, `ScrollView`, `ListView`… Read `lib/vyto/ui/README.md` first |
+| Big tables (millions of rows) | `vyto/ui/datatable` | virtualized |
+| Charts | `vyto/ui/chart` | |
+| Dialogs, confirm, panels | `vyto/ui/dialog`, `vyto/ui/feedback` | |
+| Skins | `vyto/ui` (`skin_ios`, `theme_ios`, …) | `vyto/ui/skins/*` |
+| Anti-aliased rich rendering | `vyto/gfx` | blend2d; must be built first (`lib/vyto/gfx/native/build-blend2d.sh`). Tests skip silently without it |
+| Raw pixel window, no widgets | `vyto/surface`, `vyto/surface/ttf` | lean tier; TrueType text in pure Vyto |
+| OS file dialogs, message boxes | `vyto/desktop` | plus `/menu`, `/notify`, `/print`, `/secret`, `/service`, `/channel` |
+| Windows native look / installer | `vyto/win/d2d`, `vyto/win/manifest`, `vytoc build --installer` | |
+| Images: write / decode | `vyto/media/image` | stb, vendored. `vyto/media/image/decode` is the blend2d route |
+| Audio playback / alert sounds | `vyto/media/audio`, `vyto/media/audio/cue` | opening the device takes about 0.5 s, so do it at startup |
+| QR / barcodes | `vyto/media/qr`, `vyto/media/barcode` | pure Vyto |
+| Animation clock | `vyto/anim` | outside the toolkit; inside it, `vyto/ui/anim` `Tween` |
+| Software 3D | `vyto/raster3d` | |
+| Android app | `vyto/mobile/android/*` | `ui`, `net`, `intl`, `storage`, `notify`, `haptics`, `manifest`… |
+| Hardware: serial, USB, GPIO, I2C, SPI, camera, sensors, power | `vyto/hw/<name>` | Linux, mostly; serial, power and USB also on Windows |
+
+## Testing
+
+| Need | Import | Notes |
+|---|---|---|
+| Unit tests on values | `vyto/dev/test` | see `tests/unit/` for the shape |
+| UI render snapshots | `vyto/gfx/snapshot` | needs blend2d |
+| Golden tests | (convention) | `examples/NN_name.vt` + `.expected` stdout diff. Never print a raw float or a time |
