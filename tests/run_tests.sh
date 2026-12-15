@@ -290,6 +290,25 @@ else
     echo "FAIL freestanding_image_stub (vyto/media/image's VT_NO_LIBC arm does not build)"
     fail=1
 fi
+# vyto/net/ifaces: getifaddrs on POSIX, GetAdaptersAddresses on Win32. Read with
+# nm, not the exit status (ar resolves nothing): the object defining vif_list
+# must reference no external symbol, which a bypassed guard would.
+if ./vytoc build tests/fixtures/ifaces_freestanding.vt --freestanding --cc gcc \
+        -o examples/.vyto-cache/libvif_fs.a >/dev/null 2>&1; then
+    vif_obj=$(nm -A examples/.vyto-cache/libvif_fs.a 2>/dev/null \
+        | awk '/ T vif_list$/ { split($1, a, ":"); print a[2]; exit }')
+    vif_undef=$(nm -A examples/.vyto-cache/libvif_fs.a 2>/dev/null \
+        | grep -c ":$vif_obj: *U ")
+    if [ -n "$vif_obj" ] && [ "$vif_undef" -eq 0 ]; then
+        echo "PASS freestanding_ifaces_stub"
+    else
+        echo "FAIL freestanding_ifaces_stub (stub object '$vif_obj' has $vif_undef undefined symbols)"
+        fail=1
+    fi
+else
+    echo "FAIL freestanding_ifaces_stub (vyto/net/ifaces's VT_NO_LIBC arm does not build)"
+    fail=1
+fi
 # vyto/media/audio: miniaudio needs pthreads, dlopen and libm, so both shim
 # TUs carry a VT_NO_LIBC arm (audio_ma.c becomes empty). Read with nm, not the
 # exit status: the object defining vaud_open must reference nothing, and no

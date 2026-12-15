@@ -669,6 +669,7 @@ everything else is pure Vyto.
 | `vyto/net/socket` ⚙ | TCP/UDP sockets, non-blocking mode, `PollSet` event loop |
 | `vyto/net/websocket` ⚙ | WebSocket client |
 | `vyto/net/link` · `vyto/net/wifi` ⚙ | interface status and the control plane · WiFi scan and connect |
+| `vyto/net/ifaces` ⚙ | every adapter's kind (Ethernet, Wi-Fi, mobile), state, IPv4 address and subnet — Linux, macOS, Windows |
 | `vyto/net/raw` ⚙ | link-layer Ethernet frames over `AF_PACKET` |
 
 **Graphics & UI**

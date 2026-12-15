@@ -1,0 +1,75 @@
+// vyto/net/ifaces — the machine's network adapters: what kind each is, whether
+// it is up, and its IPv4 address and subnet.
+//
+//     for (let i in netIfaces()) {
+//         if (i.up && i.kind != KIND_LOOPBACK) { print(`{i.name} {i.kind} {i.addr}/{i.prefix}`); }
+//     }
+//
+// For support and diagnostics: "the till is on a phone hotspot", "the printer
+// is on another subnet". `kind` is a best effort: a USB modem or a tethered
+// phone that presents itself as Ethernet is reported as `mobile` when its
+// driver (Linux) or description (Windows) gives it away.
+//
+// Linux and macOS read getifaddrs (plus /sys/class/net on Linux for the kind);
+// Windows asks GetAdaptersAddresses, looked up at run time so nothing is added
+// to the link line. A freestanding build gets an empty list. Never panics: an
+// empty list when the adapters cannot be read.
+//
+// A snapshot, taken once per call. For a live view of one Linux link (carrier,
+// speed, byte counters) see vyto/net/link, which reads sysfs on each access.
+
+extern "C" {
+    fn vif_list(buf: cstring, cap: i32): i32;
+}
+
+export const KIND_ETHERNET: string = "ethernet";
+export const KIND_WIFI: string = "wifi";
+export const KIND_MOBILE: string = "mobile";      // a USB modem, a tethered phone, PPP
+export const KIND_LOOPBACK: string = "loopback";
+export const KIND_OTHER: string = "other";        // VPN tunnels, bridges, virtual adapters
+
+export class IfaceInfo {
+    name: string;      // "eth0", "wlan0"; on Windows the friendly name, "Local Area Connection"
+    kind: string;      // one of the KIND_* values
+    up: bool;          // connected and carrying traffic
+    addr: string;      // the first IPv4 address, "192.168.8.10"; "" when it has none
+    prefix: int;       // its subnet's prefix length, 24 for a /24; -1 when no address
+    driver: string;    // Linux: the kernel driver ("e1000e"); Windows: the description. May be ""
+
+    fn init() {
+        this.name = "";
+        this.kind = KIND_OTHER;
+        this.up = false;
+        this.addr = "";
+        this.prefix = -1;
+        this.driver = "";
+    }
+}
+
+// Every adapter, loopback included, in the order the OS lists them.
+export fn netIfaces(): IfaceInfo[] {
+    let out: IfaceInfo[] = [];
+    let cap = 8192;
+    let buf = bytes(cap);
+    let n = vif_list(buf as cstring, cap as i32) as int;
+    if (n >= cap) {
+        cap = n + 1;
+        buf = bytes(cap);
+        n = vif_list(buf as cstring, cap as i32) as int;
+        if (n >= cap) { n = cap - 1; }
+    }
+    if (n <= 0) { return out; }
+    for (let line in strbytes(buf, n).split("\n")) {
+        let f = line.split("\t");
+        if (f.len < 6 || f[0] == "") { continue; }
+        let i = new IfaceInfo();
+        i.name = f[0];
+        i.kind = f[1];
+        i.up = f[2] == "1";
+        i.addr = f[3];
+        i.prefix = f[4].to_int();
+        i.driver = f[5];
+        out.push(i);
+    }
+    return out;
+}
