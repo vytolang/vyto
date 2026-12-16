@@ -1,8 +1,12 @@
 /* Vyto embedded-asset registry — see vyto_vfs.h. */
 #include "vyto_vfs.h"
 #include "vyto_host.h"   /* vt_host_realloc: freestanding-safe (no bare libc realloc) */
+#ifndef VT_NO_LIBC
 #include <stdlib.h>
 #include <string.h>
+#endif
+/* Freestanding, vyto_rt.h declares strlen/memcmp/memcpy and vyto_rt.c defines
+   them: a toolchain with no libc headers at all (bare wasm32) has no <string.h>. */
 
 typedef struct {
     const char *logical;

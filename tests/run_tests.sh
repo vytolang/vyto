@@ -217,9 +217,21 @@ else
     echo "FAIL freestanding_build_run"
     fail=1
 fi
-if nm examples/.vyto-cache/vyto_rt_gcc_fs.o 2>/dev/null | grep ' U ' | grep -qv 'vt_host_'; then
-    echo "FAIL freestanding_no_libc (runtime object references a libc symbol)"
-    nm examples/.vyto-cache/vyto_rt_gcc_fs.o | grep ' U ' | grep -v 'vt_host_' | head
+# Every symbol the freestanding archive leaves undefined must be a vt_host_*
+# hook. Read from the archive itself: the runtime object's name in the cache is
+# a content hash, and this check once read a fixed path that no longer existed,
+# so nm failed silently and it passed while checking nothing. An archive that
+# defines nothing (not built, unreadable) is a failure, not a pass.
+fs_nm=$(nm examples/.vyto-cache/libhello_fs.a 2>/dev/null)
+fs_defined=$(printf '%s\n' "$fs_nm" | awk 'NF == 3 && $2 ~ /^[TDBRCV]$/ {print $3}' | sort -u)
+fs_libc=$(printf '%s\n' "$fs_nm" | awk '$1 == "U" {print $2}' | sort -u |
+          grep -vx -F "$(printf '%s\n' "$fs_defined")" | grep -v '^vt_host_')
+if [ -z "$fs_defined" ]; then
+    echo "FAIL freestanding_no_libc (could not read the freestanding archive)"
+    fail=1
+elif [ -n "$fs_libc" ]; then
+    echo "FAIL freestanding_no_libc (the runtime references a libc symbol)"
+    printf '%s\n' "$fs_libc" | head
     fail=1
 else
     echo "PASS freestanding_no_libc"
