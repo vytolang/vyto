@@ -58,9 +58,10 @@ vytoc build app.vt --target windows-x64 -o app.exe   # cross-compile needs --tar
 Each of these compiles and then does the wrong thing, or fails far from where
 the cause is. Check new code against this list.
 
-1. **Binary operands evaluate right to left.** In `f() + g()`, `g` runs first.
-   Never put two side effects in one expression. Template literal holes are the
-   one exception: they run left to right.
+1. **Evaluation is left to right**: `f() + g()` and `h(f(), g())` call `f`
+   first, as template holes do. This holds from vytoc of 2026-12-18; before it
+   the C compiler chose (gcc went right to left). Code that reads state a call
+   changes is still clearest with the call on its own line.
 2. **Closures capture by value.** A closure can call methods on a captured
    object, but `count += 1` on a captured `int` does not change the outer
    variable. Keep changing state in a class instance (see idioms.md "UI").

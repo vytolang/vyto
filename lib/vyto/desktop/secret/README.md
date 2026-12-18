@@ -46,8 +46,8 @@ mid-write leaves the old secret, never half of a new one.
 | `secret_remove(path)` | `bool` | deletes the file; false if there was none |
 | `secret_encrypted()` | `bool` | true where the contents are encrypted (Windows DPAPI); false where the file's permissions are the protection |
 
-Binary operands evaluate right to left. Call `secret_load` on its own line
-before asking `secret_found()`.
+Call `secret_load` on its own line before asking `secret_found()`, so the
+order is plain to read.
 
 A freestanding build (`--freestanding`) compiles, and every call returns its
 failure value.

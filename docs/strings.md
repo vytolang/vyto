@@ -152,10 +152,10 @@ Two things to get right here:
 
 - **The out-array must already have an element.** These write `out[0]`, so
   `[0]` is the correct initialiser; `[]` panics with an out-of-bounds index.
-- **Don't read `out[0]` in the same expression that calls the parser.** Vyto
-  evaluates binary operands **right to left**, so
-  `print(parse_int(s, out) + " " + out[0])` reads `out[0]` *before* the call
-  fills it. Sequence them, as above.
+- **Read `out[0]` after the call, never before it.** Operands evaluate left to
+  right, so `print(parse_int(s, out) + " " + out[0])` calls first and then
+  reads, but `out[0] + ...parse_int(s, out)` reads first. Sequencing them, as
+  above, says it plainly.
 
 `parse_int` also rejects int64 overflow (which `to_int` discovers by aborting),
 rejects surrounding whitespace, and rejects hex rather than silently reading
@@ -197,9 +197,9 @@ Four things to know:
 - **`{{` and `}}` are the brace escapes**, and both are required — a bare `}` is
   an error, so the two stay symmetric and a typo is caught rather than accepted.
   `` `{{"id": {id}}}` `` produces `{"id": 42}`.
-- **Holes evaluate strictly left to right.** This is a *stronger* guarantee than
-  `+`, whose operands evaluate right to left (§2, "Numbers"), so
-  `` `{a()}{b()}` `` calls `a` then `b` while `a() + b()` does not promise that.
+- **Holes evaluate strictly left to right**, as the operands of `+` and the
+  arguments of a call do: `` `{a()}{b()}` ``, `a() + b()` and `f(a(), b())`
+  all call `a` first.
 
 A hole accepts what `+` accepts: strings, any numeric type, and `bool`. A
 `cstring` needs an explicit `str(p)`, as everywhere else.

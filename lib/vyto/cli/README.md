@@ -287,7 +287,6 @@ Fixtures feed hand-built `string[]`s rather than `args()`, both because the
 example harness runs with no trailing arguments and because it makes the parser
 testable at all.
 
-> **Watch the evaluation order when writing fixtures.** Vyto evaluates binary
-> operands right-to-left, so `print("ok=" + c.parse(av) + " help=" +
-> c.helpWanted())` reads `helpWanted()` *before* `parse()` runs. Call `parse`
-> on its own line and keep the result in a `let`.
+> **Call `parse` on its own line when writing fixtures**, and keep the result
+> in a `let`. Operands evaluate left to right, so `"ok=" + c.parse(av) + " help="
+> + c.helpWanted()` does parse first, but a separate line says so plainly.

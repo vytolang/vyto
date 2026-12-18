@@ -231,11 +231,17 @@ examples: `lib/vyto/surface/vsurf.vt`, `examples/greeter/greeter.vt`.
 
 ## Things that will bite you
 
-**Binary operands evaluate right to left.** Documented at `docs/strings.md` §2.
-Never chain side effects in one expression. The one exception is a **template
-literal**, whose holes evaluate left to right — the emitted join fills a parts
-array through comma operators, which are sequence points, so `` `{a()}{b()}` ``
-is ordered where `a() + b()` is not.
+**Evaluation is left to right, and vytoc has to enforce it.** C leaves the
+order of `a() + b()` and `f(a(), b())` unspecified, and gcc (right to left)
+and clang (left to right) really differ, so before 2026-12-18 the order
+depended on the C compiler. Now `emit.c` (`bin_order_shows`, `args_list`)
+stores the left operand / earlier arguments in temps behind a comma operator
+whenever one side runs code and the other is not a local or a literal;
+arithmetic on locals emits exactly as before. Template holes and array
+literals were already ordered the same way. `examples/123_eval_order.vt`
+checks it; run it with `--cc clang --clean` too, since `make test` is gcc
+only. Not covered: a builtin method's receiver against its arguments
+(`xs.push(f())` evaluates `f()` before `xs`, on purpose).
 
 **`native/src/*.c` is globbed flat and every file compiles on every target.**
 There is no per-file platform filter. A platform-specific source must wrap its

@@ -197,6 +197,7 @@ typedef struct EScope {
 
 typedef struct Em {
     Module *mod;
+    char *argseq;   /* a call's arguments stored in order, "t0 = a(), t1 = b()": wraps the call (args_list) */
     SBuf *out;      /* function body */
     SBuf *pre;      /* declarations at top of function */
     SBuf *aux;      /* module-level helpers (arrows, wrappers), shared */
@@ -308,6 +309,40 @@ static void retain_assigned_params(Em *em, FnDecl *fd) {
 /* ---------------- expressions ---------------- */
 
 static char *ex(Em *em, Expr *e, bool *fresh);
+
+/* Can evaluating `e` run code: a call (a function, a method, a closure, a
+   constructor), an assignment, or a to-string of an object? */
+static bool ex_runs_code(Expr *e) {
+    if (!e) return false;
+    switch (e->kind) {
+    case EX_CALL: case EX_NEW: case EX_ASSIGN: return true;
+    case EX_ARROW: return false;
+    case EX_STRCONV:
+        if (e->lhs && e->lhs->type && type_is_ref(e->lhs->type) && e->lhs->type->kind != TY_STRING) return true;
+        break;
+    default: break;
+    }
+    if (ex_runs_code(e->lhs) || ex_runs_code(e->rhs)) return true;
+    for (int i = 0; i < e->nargs; i++)
+        if (ex_runs_code(e->args[i])) return true;
+    return false;
+}
+
+/* Is `e` a value no call can change: a literal, `this`, or a local read
+   (a closure captures by value, so a callee cannot reach the caller's local). */
+static bool ex_settled(Expr *e) {
+    switch (e->kind) {
+    case EX_INT: case EX_FLOAT: case EX_STR: case EX_BOOL: case EX_NULL: case EX_THIS: return true;
+    case EX_IDENT: return e->local != NULL;
+    default: return false;
+    }
+}
+
+/* Would C's choice of operand order change what `e` computes? */
+static bool bin_order_shows(Expr *e) {
+    return (ex_runs_code(e->rhs) && !ex_settled(e->lhs)) ||
+           (ex_runs_code(e->lhs) && !ex_settled(e->rhs));
+}
 static void emit_arrow_defs(Em *em, Expr *e);
 static void emit_stmt(Em *em, Stmt *s);
 static void emit_stmts(Em *em, Stmt **body, int n);
@@ -371,10 +406,27 @@ static char *ex_o(Em *em, Expr *e, Type *target) {
 static char *args_list(Em *em, Expr **args, int n, Param *params, Type **ptypes) {
     SBuf sb;
     sb_init(&sb);
+    /* Arguments evaluate left to right. C leaves their order unspecified (gcc
+       goes right to left, clang left to right), so when it could show, each
+       is stored in a temp in order, and the call is wrapped in the comma
+       expression held in em->argseq (call_in_order). */
+    bool ordered = false;
+    for (int i = 0; i < n && !ordered; i++) {
+        if (!ex_runs_code(args[i])) continue;
+        for (int j = 0; j < n; j++)
+            if (j != i && !ex_settled(args[j])) ordered = true;
+    }
     for (int i = 0; i < n; i++) {
         if (i) sb_puts(&sb, ", ");
         Type *pt = params ? params[i].type : (ptypes ? ptypes[i] : NULL);
-        sb_puts(&sb, ex_v(em, args[i], pt));
+        char *v = ex_v(em, args[i], pt);
+        if (ordered) {
+            const char *t = newtemp(em, pt ? pt : args[i]->type, false);
+            char *set = arena_printf(&g_arena, "%s = %s", t, v);
+            em->argseq = em->argseq ? arena_printf(&g_arena, "%s, %s", em->argseq, set) : set;
+            v = (char *)t;
+        }
+        sb_puts(&sb, v);
     }
     char *out = arena_strdup(&g_arena, sb.data);
     sb_free(&sb);
@@ -685,8 +737,8 @@ static char *emit_call(Em *em, Expr *e, bool *fresh) {
                slot (len already bumped) and the typed store happens here, so
                the scale is a constant and the common case makes no call. The
                value is still spilled to `tv` FIRST, before the receiver is
-               evaluated, preserving the right-to-left operand order (and a
-               value expression that reads the array sees its old length). A
+               evaluated (so a value expression that reads the array sees its
+               old length). A
                ref element is retained on store, exactly as vt_arr_push did. */
             const char *ct = c_type(et);
             /* A ref element is taken OWNED (ex_o): a fresh value -- `new X()`,
@@ -1141,6 +1193,77 @@ static char *emit_call(Em *em, Expr *e, bool *fresh) {
                         tc, cv, sig, g, tc, e->nargs ? ", " : "", args);
 }
 
+/* A binary operation whose left operand is already the C fragment `L`. */
+static char *ex_bin(Em *em, Expr *e, char *L, bool *fresh) {
+    Type *lt = e->lhs->type, *rt = e->rhs->type;
+    if (e->op == T_PLUS && e->type->kind == TY_STRING) {
+        *fresh = true;
+        /* string + int: fuse the to-string and the concat into one alloc
+           (vt_str_concat_int) instead of vt_str_concat(a, vt_str_from_int(v)). */
+        if (lt->kind == TY_STRING && e->rhs->kind == EX_STRCONV &&
+            type_is_int(e->rhs->lhs->type))
+            return arena_printf(&g_arena, "vt_str_concat_int(%s, (int64_t)(%s))",
+                                L, ex_v(em, e->rhs->lhs, NULL));
+        return arena_printf(&g_arena, "vt_str_concat(%s, %s)", L,
+                            ex_b(em, e->rhs));
+    }
+    if ((e->op == T_EQ || e->op == T_NEQ) &&
+        (lt->kind == TY_STRING && rt->kind == TY_STRING))
+        return arena_printf(&g_arena, "(%svt_str_eq(%s, %s))", e->op == T_NEQ ? "!" : "",
+                            L, ex_b(em, e->rhs));
+    if ((e->op == T_EQ || e->op == T_NEQ) && (type_is_ref(lt) || type_is_ref(rt)))
+        return arena_printf(&g_arena, "((void*)(%s) %s (void*)(%s))", L,
+                            e->op == T_EQ ? "==" : "!=", ex_b(em, e->rhs));
+    const char *op = NULL;
+    switch (e->op) {
+    case T_PLUS: op = "+"; break; case T_MINUS: op = "-"; break;
+    case T_STAR: op = "*"; break; case T_SLASH: op = "/"; break;
+    case T_PERCENT: op = "%"; break;
+    case T_LT: op = "<"; break; case T_LE: op = "<="; break;
+    case T_GT: op = ">"; break; case T_GE: op = ">="; break;
+    case T_EQ: op = "=="; break; case T_NEQ: op = "!="; break;
+    case T_ANDAND: op = "&&"; break; case T_OROR: op = "||"; break;
+    case T_AMP: op = "&"; break; case T_PIPE: op = "|"; break;
+    case T_CARET: op = "^"; break;
+    case T_SHL: op = "<<"; break; case T_SHR: op = ">>"; break;
+    }
+    const char *lo, *hi;
+    if (g_checks && (e->op == T_PLUS || e->op == T_MINUS || e->op == T_STAR) &&
+        int_bounds(e->type, &lo, &hi)) {
+        const char *fn = e->op == T_PLUS ? "vt_ck_add"
+                       : e->op == T_MINUS ? "vt_ck_sub" : "vt_ck_mul";
+        return arena_printf(&g_arena, "%s(%s, %s, %s, %s, \"%s\", %d)", fn,
+                            L, ex_b(em, e->rhs), lo, hi,
+                            c_escape(e->loc.file, strlen(e->loc.file)), e->loc.line);
+    }
+    /* integer divide/modulo: guard zero divisor (SIGFPE) and INT_MIN/-1 (UB) */
+    if (g_checks && (e->op == T_SLASH || e->op == T_PERCENT) && type_is_int(e->type)) {
+        const char *esc = c_escape(e->loc.file, strlen(e->loc.file));
+        if (type_unsigned_int(e->type)) {
+            const char *fn = e->op == T_SLASH ? "vt_ck_udiv" : "vt_ck_umod";
+            return arena_printf(&g_arena, "((%s)%s(%s, %s, \"%s\", %d))", c_type(e->type), fn,
+                                L, ex_b(em, e->rhs), esc, e->loc.line);
+        }
+        if (e->op == T_PERCENT)
+            return arena_printf(&g_arena, "((%s)vt_ck_mod(%s, %s, \"%s\", %d))", c_type(e->type),
+                                L, ex_b(em, e->rhs), esc, e->loc.line);
+        const char *dlo = "INT64_MIN", *dhi = "INT64_MAX";
+        int_bounds(e->type, &dlo, &dhi);
+        return arena_printf(&g_arena, "((%s)vt_ck_div(%s, %s, %s, %s, \"%s\", %d))",
+                            c_type(e->type), L, ex_b(em, e->rhs), dlo, dhi, esc,
+                            e->loc.line);
+    }
+    /* shifts: guard the amount (negative / >= width is C UB) */
+    if (g_checks && (e->op == T_SHL || e->op == T_SHR) && type_is_int(e->type)) {
+        const char *fn = e->op == T_SHL ? "vt_ck_shl"
+                       : type_unsigned_int(e->type) ? "vt_ck_shru" : "vt_ck_shr";
+        return arena_printf(&g_arena, "((%s)%s(%s, %s, %d, \"%s\", %d))", c_type(e->type), fn,
+                            L, ex_b(em, e->rhs), type_bits(e->type),
+                            c_escape(e->loc.file, strlen(e->loc.file)), e->loc.line);
+    }
+    return arena_printf(&g_arena, "(%s %s %s)", L, op, ex_b(em, e->rhs));
+}
+
 static char *ex(Em *em, Expr *e, bool *fresh) {
     *fresh = false;
     switch (e->kind) {
@@ -1319,75 +1442,28 @@ static char *ex(Em *em, Expr *e, bool *fresh) {
                             ex_b(em, e->lhs));
     }
     case EX_BIN: {
-        Type *lt = e->lhs->type, *rt = e->rhs->type;
-        if (e->op == T_PLUS && e->type->kind == TY_STRING) {
-            *fresh = true;
-            /* string + int: fuse the to-string and the concat into one alloc
-               (vt_str_concat_int) instead of vt_str_concat(a, vt_str_from_int(v)). */
-            if (lt->kind == TY_STRING && e->rhs->kind == EX_STRCONV &&
-                type_is_int(e->rhs->lhs->type))
-                return arena_printf(&g_arena, "vt_str_concat_int(%s, (int64_t)(%s))",
-                                    ex_b(em, e->lhs), ex_v(em, e->rhs->lhs, NULL));
-            return arena_printf(&g_arena, "vt_str_concat(%s, %s)", ex_b(em, e->lhs),
-                                ex_b(em, e->rhs));
+        /* Operands evaluate left to right. C leaves the order of `a() + b()`
+           unspecified, and gcc and clang really do differ (gcc runs b first),
+           so when the order can show, the left operand is stored first and
+           the comma operator, a sequence point, puts it before the right.
+           `&&` and `||` are ordered by C already; arithmetic on locals and
+           literals emits exactly as it always did. */
+        if (e->op != T_ANDAND && e->op != T_OROR && bin_order_shows(e)) {
+            const char *tl = newtemp(em, e->lhs->type, false);
+            char *first = arena_printf(&g_arena, "%s = %s", tl, ex_b(em, e->lhs));
+            char *rest = ex_bin(em, e, (char *)tl, fresh);
+            return arena_printf(&g_arena, "(%s, %s)", first, rest);
         }
-        if ((e->op == T_EQ || e->op == T_NEQ) &&
-            (lt->kind == TY_STRING && rt->kind == TY_STRING))
-            return arena_printf(&g_arena, "(%svt_str_eq(%s, %s))", e->op == T_NEQ ? "!" : "",
-                                ex_b(em, e->lhs), ex_b(em, e->rhs));
-        if ((e->op == T_EQ || e->op == T_NEQ) && (type_is_ref(lt) || type_is_ref(rt)))
-            return arena_printf(&g_arena, "((void*)(%s) %s (void*)(%s))", ex_b(em, e->lhs),
-                                e->op == T_EQ ? "==" : "!=", ex_b(em, e->rhs));
-        const char *op = NULL;
-        switch (e->op) {
-        case T_PLUS: op = "+"; break; case T_MINUS: op = "-"; break;
-        case T_STAR: op = "*"; break; case T_SLASH: op = "/"; break;
-        case T_PERCENT: op = "%"; break;
-        case T_LT: op = "<"; break; case T_LE: op = "<="; break;
-        case T_GT: op = ">"; break; case T_GE: op = ">="; break;
-        case T_EQ: op = "=="; break; case T_NEQ: op = "!="; break;
-        case T_ANDAND: op = "&&"; break; case T_OROR: op = "||"; break;
-        case T_AMP: op = "&"; break; case T_PIPE: op = "|"; break;
-        case T_CARET: op = "^"; break;
-        case T_SHL: op = "<<"; break; case T_SHR: op = ">>"; break;
-        }
-        const char *lo, *hi;
-        if (g_checks && (e->op == T_PLUS || e->op == T_MINUS || e->op == T_STAR) &&
-            int_bounds(e->type, &lo, &hi)) {
-            const char *fn = e->op == T_PLUS ? "vt_ck_add"
-                           : e->op == T_MINUS ? "vt_ck_sub" : "vt_ck_mul";
-            return arena_printf(&g_arena, "%s(%s, %s, %s, %s, \"%s\", %d)", fn,
-                                ex_b(em, e->lhs), ex_b(em, e->rhs), lo, hi,
-                                c_escape(e->loc.file, strlen(e->loc.file)), e->loc.line);
-        }
-        /* integer divide/modulo: guard zero divisor (SIGFPE) and INT_MIN/-1 (UB) */
-        if (g_checks && (e->op == T_SLASH || e->op == T_PERCENT) && type_is_int(e->type)) {
-            const char *esc = c_escape(e->loc.file, strlen(e->loc.file));
-            if (type_unsigned_int(e->type)) {
-                const char *fn = e->op == T_SLASH ? "vt_ck_udiv" : "vt_ck_umod";
-                return arena_printf(&g_arena, "((%s)%s(%s, %s, \"%s\", %d))", c_type(e->type), fn,
-                                    ex_b(em, e->lhs), ex_b(em, e->rhs), esc, e->loc.line);
-            }
-            if (e->op == T_PERCENT)
-                return arena_printf(&g_arena, "((%s)vt_ck_mod(%s, %s, \"%s\", %d))", c_type(e->type),
-                                    ex_b(em, e->lhs), ex_b(em, e->rhs), esc, e->loc.line);
-            const char *dlo = "INT64_MIN", *dhi = "INT64_MAX";
-            int_bounds(e->type, &dlo, &dhi);
-            return arena_printf(&g_arena, "((%s)vt_ck_div(%s, %s, %s, %s, \"%s\", %d))",
-                                c_type(e->type), ex_b(em, e->lhs), ex_b(em, e->rhs), dlo, dhi, esc,
-                                e->loc.line);
-        }
-        /* shifts: guard the amount (negative / >= width is C UB) */
-        if (g_checks && (e->op == T_SHL || e->op == T_SHR) && type_is_int(e->type)) {
-            const char *fn = e->op == T_SHL ? "vt_ck_shl"
-                           : type_unsigned_int(e->type) ? "vt_ck_shru" : "vt_ck_shr";
-            return arena_printf(&g_arena, "((%s)%s(%s, %s, %d, \"%s\", %d))", c_type(e->type), fn,
-                                ex_b(em, e->lhs), ex_b(em, e->rhs), type_bits(e->type),
-                                c_escape(e->loc.file, strlen(e->loc.file)), e->loc.line);
-        }
-        return arena_printf(&g_arena, "(%s %s %s)", ex_b(em, e->lhs), op, ex_b(em, e->rhs));
+        return ex_bin(em, e, ex_b(em, e->lhs), fresh);
     }
-    case EX_CALL: return emit_call(em, e, fresh);
+    case EX_CALL: {
+        char *saved = em->argseq;
+        em->argseq = NULL;
+        char *r = emit_call(em, e, fresh);
+        if (em->argseq) r = arena_printf(&g_arena, "(%s, %s)", em->argseq, r);
+        em->argseq = saved;
+        return r;
+    }
     case EX_NEW: {
         *fresh = true;
         if (e->cast_type) /* map */
@@ -1400,8 +1476,13 @@ static char *ex(Em *em, Expr *e, bool *fresh) {
                                 class_cname(cd), e->region, class_cname(cd), class_cname(cd));
         FnDecl *ctor = NULL;
         for (ClassDecl *k = cd; k && !ctor; k = k->parent) ctor = k->ctor;
-        return arena_printf(&g_arena, "%s__new(%s)", class_cname(cd),
-                            ctor ? args_list(em, e->args, e->nargs, ctor->params, NULL) : "");
+        char *saved = em->argseq;
+        em->argseq = NULL;
+        char *r = arena_printf(&g_arena, "%s__new(%s)", class_cname(cd),
+                               ctor ? args_list(em, e->args, e->nargs, ctor->params, NULL) : "");
+        if (em->argseq) r = arena_printf(&g_arena, "(%s, %s)", em->argseq, r);
+        em->argseq = saved;
+        return r;
     }
     case EX_ARRAYLIT: {
         *fresh = true;
@@ -1426,8 +1507,8 @@ static char *ex(Em *em, Expr *e, bool *fresh) {
            parts are filled by a comma-expression rather than passed as call
            arguments on purpose: the comma operator is a sequence point, so the
            holes evaluate strictly left to right, while C leaves the order of
-           function arguments unspecified. (Note this is a *stronger* guarantee
-           than `+`, whose operands go right to left — see docs/strings.md.)
+           function arguments unspecified. `+` and call arguments get the
+           same order the same way (bin_order_shows, args_list).
 
            Every part goes through ex_b, which spills a freshly-built string
            into an owned temp released at the end of the statement and passes a
