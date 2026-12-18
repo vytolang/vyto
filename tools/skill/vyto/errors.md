@@ -15,7 +15,7 @@ compiling each mistake. Find the message, then apply the fix.
 | `arithmetic needs matching numeric types (float vs int)` | `x * n` with a float and an int | `x * (n as float)`, or `(x as int) * n`. Nothing converts implicitly |
 | `type mismatch in let: expected float, got int` | `let y: float = n;` where `n` is an int variable | `n as float`. A bare literal (`let x: float = 3;`) is accepted |
 | `type mismatch in argument: expected string, got int` | `print(genericFn(...))`; also any string parameter given an int | wrap it in `str(...)`, or use `+ ""` or a template |
-| `comparison needs matching numeric types (string vs string)` | `a < b` on strings | `byte_comp(a, 0, a.len, b, 0, b.len) < 0`, or `str_cmp` from `vyto/util/sort` |
+| `strings have no '<': write …` | `a < b` (or `>`, `<=`, `>=`) on strings | what the message says: `a.is_bytes_less_than(b)`, `a.compare(b) <= 0`, or the `is_char_…` pair to ignore case |
 | `cannot compare int and string` | `n == "1"` | convert one side: `str(n) == "1"`, or `s.to_int()` (which panics on bad input) |
 | `strings have no method 'len'` | `s.len()` | `.len` is a field: `s.len`. The same for arrays and maps |
 | `strings have no method 'size'` (or any other name) | the method doesn't exist | see the method list in syntax.md or `docs/builtins.md` |

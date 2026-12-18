@@ -52,11 +52,27 @@ No import needed. `s` is the receiver throughout.
 | `s.index_of(sub)` | `int` | First byte offset, or `-1`. Empty `sub` → `0`. |
 | `s.last_index_of(sub)` | `int` | Last byte offset, or `-1`. |
 | `s.count(sub)` | `int` | **Non-overlapping**: `"aaa".count("aa") == 1`. Empty `sub` → `0`. |
+| `s.compare(t)` | `int` | `-1`, `0` or `1`, in byte order. See "Comparing and ordering". |
+| `s.is_bytes_less_than(t)` / `s.is_bytes_greater_than(t)` | `bool` | Byte order. |
+| `s.is_char_less_than(t)` / `s.is_char_greater_than(t)` | `bool` | Byte order, ASCII case ignored. |
 
 ### Comparing and ordering
 
-`==` and `!=` compare strings by value. **There is no `<` on strings** — `a < b`
-is a type error, not a byte comparison. Ordering comes from `byte_comp`:
+`==` and `!=` compare strings by value, byte for byte (so case counts).
+**There is no `<`, `>`, `<=` or `>=` on strings**: `a < b` is a compile error
+whose message names what to write instead. Order is said in words:
+
+| Method | Returns | Order |
+|---|---|---|
+| `a.compare(b)` | `int` | `-1`, `0` or `1`, in byte order. For UTF-8 that is also code-point order, so capitals come before lower case (`"Zebra"` before `"apple"`) |
+| `a.is_bytes_less_than(b)` / `a.is_bytes_greater_than(b)` | `bool` | byte order, as `compare` |
+| `a.is_char_less_than(b)` / `a.is_char_greater_than(b)` | `bool` | byte order with ASCII letters compared as lower case: `"apple"` before `"Zebra"`, and `"Apple"` is neither less nor greater than `"apple"`. In place, no lowered copies |
+
+`a <= b` is `a.compare(b) <= 0`; ignoring case it is `!a.is_char_greater_than(b)`.
+None of these knows a language's alphabet (where `é` sorts beside `e`): for
+that, use a `Collator` from `vyto/intl`.
+
+Underneath them is `byte_comp`, for ranges inside larger strings:
 
 ```js
 byte_comp(a, alo, ahi, b, blo, bhi): int
@@ -68,12 +84,12 @@ string that extends it (`"fig"` before `"figs"`). Offsets are **clamped**, not
 checked — out-of-range or inverted bounds give a defined answer rather than a
 panic or an out-of-buffer read.
 
-For whole strings, reach for the wrapper instead of spelling out the bounds:
+For whole strings, reach for `compare` instead of spelling out the bounds.
+`str_cmp(a, b)` in `vyto/util/text` is the same as a function value (it was in
+`vyto/util/sort`, which still re-exports it):
 
 ```js
-import { str_cmp } from "vyto/util/sort";
-
-names.sort((a, b) => str_cmp(a, b));      // the way to sort a string[]
+names.sort((a, b) => a.compare(b));       // the way to sort a string[]
 ```
 
 The range form earns its keep when the text you are comparing already lives
@@ -555,8 +571,8 @@ Use `foldCase` or a `Collator` for case-insensitive comparison of real text;
 | Split into before/match/after | `re.partition(s)` |
 | Count characters for display | `unicode.graphemes(s).len` — **not** `s.len` |
 | Truncate for display | slice on a `graphemes` boundary, never on a byte index |
-| Order two strings | `sort.str_cmp(a, b)` — there is no `<` on strings |
-| Sort a `string[]` | `xs.sort((a, b) => str_cmp(a, b))` |
+| Order two strings | `a.compare(b)`, `a.is_bytes_less_than(b)`, or `a.is_char_less_than(b)` to ignore case — there is no `<` on strings |
+| Sort a `string[]` | `xs.sort((a, b) => a.compare(b))` |
 | Order two ranges inside a buffer | `byte_comp(buf, alo, ahi, buf, blo, bhi)` — no allocation |
 | Case-insensitive compare, ASCII | `text.equals_ignore_case` |
 | Case-insensitive compare, real text | `unicode.foldCase` or a `Collator` |

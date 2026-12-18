@@ -913,6 +913,14 @@ static char *emit_call(Em *em, Expr *e, bool *fresh) {
                                 c_escape(e->loc.file, strlen(e->loc.file)), e->loc.line);
         case B_STR_CONTAINS:
             return arena_printf(&g_arena, "vt_str_contains(%s, %s)", guard_recv(em, recv, "contains()", e->loc), ex_b(em, a[0]));
+        case B_STR_COMPARE:
+            return arena_printf(&g_arena, "vt_str_compare(%s, %s)", guard_recv(em, recv, "compare()", e->loc), ex_b(em, a[0]));
+        case B_STR_BYTES_LT: case B_STR_BYTES_GT: case B_STR_CHAR_LT: case B_STR_CHAR_GT: {
+            bool nocase = e->builtin == B_STR_CHAR_LT || e->builtin == B_STR_CHAR_GT;
+            bool lt = e->builtin == B_STR_BYTES_LT || e->builtin == B_STR_CHAR_LT;
+            return arena_printf(&g_arena, "(%s(%s, %s) %s 0)", nocase ? "vt_str_compare_nocase" : "vt_str_compare",
+                                guard_recv(em, recv, "a string comparison", e->loc), ex_b(em, a[0]), lt ? "<" : ">");
+        }
         case B_STR_STARTS_WITH:
             return arena_printf(&g_arena, "vt_str_starts_with(%s, %s)", guard_recv(em, recv, "starts_with()", e->loc), ex_b(em, a[0]));
         case B_STR_ENDS_WITH:

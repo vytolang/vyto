@@ -2143,6 +2143,21 @@ static Type *check_call(Ctx *c, Expr *e, Type *expected) {
                 Type *t = mk_type(TY_ARRAY); t->elem = ty_string();
                 return e->type = t;
             }
+            /* ordering: strings have no < or >, so these say which order */
+            if (n == intern("compare") || n == intern("is_bytes_less_than") ||
+                n == intern("is_bytes_greater_than") || n == intern("is_char_less_than") ||
+                n == intern("is_char_greater_than")) {
+                if (e->nargs != 1) fatal_at(e->loc, "%s takes 1 argument", n);
+                check_expr(c, e->args[0], ty_string());
+                want(c, e->args[0], ty_string(), "string method argument");
+                e->ref = REF_BUILTIN;
+                if (n == intern("compare")) { e->builtin = B_STR_COMPARE; return e->type = ty_int(); }
+                if (n == intern("is_bytes_less_than")) e->builtin = B_STR_BYTES_LT;
+                else if (n == intern("is_bytes_greater_than")) e->builtin = B_STR_BYTES_GT;
+                else if (n == intern("is_char_less_than")) e->builtin = B_STR_CHAR_LT;
+                else e->builtin = B_STR_CHAR_GT;
+                return e->type = ty_bool();
+            }
             /* 1 string arg -> bool / int / string[] */
             if (n == intern("contains") || n == intern("starts_with") ||
                 n == intern("ends_with") || n == intern("index_of") ||
@@ -2642,6 +2657,18 @@ static Type *check_expr(Ctx *c, Expr *e, Type *expected) {
             if (!type_is_int(rt)) fatal_at(e->loc, "shift amount must be an integer");
             return e->type = lt;
         case T_LT: case T_LE: case T_GT: case T_GE:
+            if (lt->kind == TY_STRING && rt->kind == TY_STRING) {
+                /* no ordering operator on strings: name the method to write */
+                const char *o = e->op == T_LT ? "<" : e->op == T_LE ? "<=" : e->op == T_GT ? ">" : ">=";
+                const char *bytes = e->op == T_LT ? "a.is_bytes_less_than(b)"
+                                  : e->op == T_LE ? "a.compare(b) <= 0"
+                                  : e->op == T_GT ? "a.is_bytes_greater_than(b)" : "a.compare(b) >= 0";
+                const char *nocase = e->op == T_LT ? "a.is_char_less_than(b)"
+                                   : e->op == T_LE ? "!a.is_char_greater_than(b)"
+                                   : e->op == T_GT ? "a.is_char_greater_than(b)" : "!a.is_char_less_than(b)";
+                fatal_at(e->loc, "strings have no '%s': write %s, or %s to ignore case "
+                         "(a Collator from vyto/intl orders by language)", o, bytes, nocase);
+            }
             if (!type_is_num(lt) || !num_join(lt, rt))
                 fatal_at(e->loc, "comparison needs matching numeric types (%s vs %s)",
                          type_str(lt), type_str(rt));

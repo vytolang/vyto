@@ -91,8 +91,9 @@ the cause is. Check new code against this list.
 9. **`s.to_int()` and `s.to_float()` panic on bad input.** For user input use
    `parse_int(s, out)` from `vyto/util/parse` or `vyto/cli`.
 10. **Strings are bytes.** `.len`, `char_at` and slicing count bytes, so
-    `"héllo".len == 6`. There is no `<` on strings: use `byte_comp` or
-    `str_cmp`. `.len` is a field, never `.len()`.
+    `"héllo".len == 6`. There is no `<` on strings: use `a.compare(b)` (-1/0/1),
+    `a.is_bytes_less_than(b)`, or `a.is_char_less_than(b)` to ignore case.
+    `.len` is a field, never `.len()`.
 11. **`m.get(k)` panics on a missing key.** Use `m.has(k)` or
     `m.get_or(k, d)`. `Map` keys are always `string`; for other key types use
     `vyto/coll/hashmap`.

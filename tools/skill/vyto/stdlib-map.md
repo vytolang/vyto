@@ -12,7 +12,7 @@ readlines listdir isdir writefile appendfile args is_release byte_comp cthunk`.
 
 | Need | Import | Notes |
 |---|---|---|
-| Build a string in a loop | `vyto/util/text` | `stringBuilder(cap)`, `.append/.appendInt/.toString()`. Also `charCount`, `strip_prefix`, `equals_ignore_case` |
+| Build a string in a loop | `vyto/util/text` | `stringBuilder(cap)`, `.append/.appendInt/.toString()`. Also `charCount`, `strip_prefix`, `equals_ignore_case`, `str_cmp` |
 | printf-style / number formatting | `vyto/util/fmt` | `fixed(x, 2)`, `hex(n)`, `pad`, `commas`. Use them inside a template hole |
 | Parse numbers without panicking | `vyto/util/parse` | `parse_int(s, out)`, where `out: int[]` holds the result |
 | Validate user input | `vyto/validator` | `v.check(s).asInt().between(1, 99)` |
@@ -26,7 +26,7 @@ readlines listdir isdir writefile appendfile args is_release byte_comp cthunk`.
 | MIME, base64, multipart | `vyto/util/mime` | |
 | UUID v4/v7 | `vyto/util/uuid` | |
 | Logging | `vyto/util/log` | levelled, JSON-lines sink |
-| Sorting helpers | `vyto/util/sort` | `str_cmp(a, b)` for string order |
+| Sorting helpers | `vyto/util/sort` | `sort_by`, `index_of_by`; string order is the built-in `a.compare(b)` (`str_cmp` is in `vyto/util/text`, re-exported here) |
 | i18n: numbers, dates, plurals | `vyto/intl` | ICU; binaries must be built (`native/build-*.sh`) |
 
 ## Files, OS, time, processes

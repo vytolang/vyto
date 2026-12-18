@@ -170,7 +170,7 @@ fn main() {
     print(c.n);                                    // 2: state lives in the object
 
     let words: string[] = ["pear", "apple", "fig"];
-    words.sort((a, b) => byte_comp(a, 0, a.len, b, 0, b.len));
+    words.sort((a, b) => a.compare(b));            // strings have no <
     let toLen: fn(string): int = (w) => w.len;     // .map needs a typed closure
     print(words.join(",") + " " + words.map(toLen).reduce(0, (s, n) => s + n));
 }

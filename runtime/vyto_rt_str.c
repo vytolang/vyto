@@ -44,6 +44,29 @@ static int64_t str_find(const char *hay, int64_t hlen, const char *ndl, int64_t 
     return -1;
 }
 
+/* s.compare(t): byte order, -1, 0 or 1. For UTF-8 this is also code-point
+   order. A null argument orders as the empty string. */
+int64_t vt_str_compare(VtString *a, VtString *b) {
+    return vt_byte_comp(a, 0, a ? a->len : 0, b, 0, b ? b->len : 0);
+}
+
+/* is_char_less_than / is_char_greater_than: byte order with ASCII letters
+   compared as lower case, so "apple" comes before "Banana". In place: no
+   lowered copies. Bytes past ASCII compare as they are. */
+int64_t vt_str_compare_nocase(VtString *a, VtString *b) {
+    int64_t an = a ? a->len : 0, bn = b ? b->len : 0;
+    int64_t m = an < bn ? an : bn;
+    for (int64_t i = 0; i < m; i++) {
+        unsigned char ca = (unsigned char)a->data[i], cb = (unsigned char)b->data[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    if (an < bn) return -1;
+    if (an > bn) return 1;
+    return 0;
+}
+
 bool vt_str_starts_with(VtString *s, VtString *p) {
     return p->len <= s->len && memcmp(s->data, p->data, (size_t)p->len) == 0;
 }

@@ -102,10 +102,11 @@ that `to_int` below deliberately lacks.
 |---|---|
 | `byte_comp(a: string, alo: int, ahi: int, b: string, blo: int, bhi: int): int` | Lexicographic compare of two byte ranges. `<0`, `0`, `>0`. Half-open `[lo, hi)`, clamped at runtime rather than panicking. |
 
-**This is the only way to order strings.** Vyto has no `<` on `string` at all —
-`"abc" < "abd"` is a compile error — so a string sort has to go through this.
-It compares in place, which matters inside a comparator: slicing to compare
-would allocate twice per comparison.
+Vyto has no `<` on `string` at all — `"abc" < "abd"` is a compile error — so
+whole strings are ordered with `a.compare(b)` and its `is_…_than` siblings, and
+`byte_comp` is for ranges inside larger strings. It compares in place, which
+matters inside a comparator: slicing to compare would allocate twice per
+comparison.
 
 ```js
 let names: string[] = ["pear", "apple", "fig"];
@@ -194,6 +195,9 @@ graphemes or locale-aware case.
 | `index_of(s: string): int` · `last_index_of(s: string): int` | Byte offset, or **`-1`** when absent. |
 | `count(s: string): int` | **Non-overlapping**: `"aaa".count("aa")` is `1`, not `2`. |
 | `char_at(i: int): string` | One byte as a string. **Panics** out of bounds. |
+| `compare(s: string): int` | `-1`, `0` or `1`, in byte order (code-point order for UTF-8). Strings have no `<`. |
+| `is_bytes_less_than(s: string): bool` · `is_bytes_greater_than(s: string): bool` | Byte order. |
+| `is_char_less_than(s: string): bool` · `is_char_greater_than(s: string): bool` | Byte order with ASCII letters compared as lower case. |
 
 ### Transforming
 
@@ -398,6 +402,9 @@ is_empty(): bool            contains(s: string): bool
 starts_with(s: string): bool            ends_with(s: string): bool
 index_of(s: string): int                last_index_of(s: string): int
 count(s: string): int                   char_at(i: int): string
+compare(s: string): int                 is_bytes_less_than(s: string): bool
+is_bytes_greater_than(s: string): bool  is_char_less_than(s: string): bool
+is_char_greater_than(s: string): bool
 to_upper(): string          to_lower(): string      reverse(): string
 trim(): string              trim_start(): string    trim_end(): string
 repeat(n: int): string      slice(lo: int, hi: int): string

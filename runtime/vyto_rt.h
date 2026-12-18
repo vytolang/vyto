@@ -465,6 +465,8 @@ bool vt_flt_is_nan(double x);
 
 /* ---- string builtin-method helpers (runtime/vyto_rt_str.c) ---- */
 bool vt_str_starts_with(VtString *s, VtString *p);
+int64_t vt_str_compare(VtString *a, VtString *b);
+int64_t vt_str_compare_nocase(VtString *a, VtString *b);
 bool vt_str_ends_with(VtString *s, VtString *p);
 bool vt_str_contains(VtString *s, VtString *sub);
 int64_t vt_str_index_of(VtString *s, VtString *sub);
