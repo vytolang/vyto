@@ -236,8 +236,8 @@ fn statusLine(code: int, reason: string): string {
 }
 
 fn main() {
-    let raw = `X-Id: 1{"\r\n"}`;                          // in a template, put CRLF in a hole
-    print(statusLine(200, "OK").len + raw.len);
+    let hdr = `X-Id: {1 + 1}\r\n`;                         // a template takes the same escapes
+    print(statusLine(200, "OK").len + hdr.len);
 }
 ```
 

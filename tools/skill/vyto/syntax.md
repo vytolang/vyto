@@ -21,6 +21,7 @@ fn main() {
     print((n as float) / 2.0);         // explicit cast, never implicit
     print("n=" + n + " ok=" + ok);     // + converts int, float, bool for you
     print(`{name} has {name.len} bytes`);   // template: one allocation, holes run left to right
+    print(`tab\there, {{braces}}, a \` backtick`); // "..." escapes work in templates; {{ }} write a brace
 
     if (n > 5) { print("big"); } else if (n > 2) { print("mid"); } else { print("small"); }
 

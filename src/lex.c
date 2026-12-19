@@ -68,14 +68,50 @@ static int hexval(int c) {
     return -1;
 }
 
+/* One escape, the backslash already consumed: the same set in "..." strings
+   and templates, so `a\r\n` and "a\r\n" are the same bytes. A template also
+   takes \` for a backtick. Anything else is an error rather than a backslash
+   kept as is, so a regex or a Windows path written in a template says so at
+   compile time instead of losing its backslashes. */
+static void scan_escape(Lexer *lx, SBuf *sb, bool tmpl) {
+    Loc at = {lx->file, lx->line, lx->col - 1};
+    int e = lx_getc(lx);
+    switch (e) {
+    case 'n': sb_putc(sb, '\n'); break;
+    case 't': sb_putc(sb, '\t'); break;
+    case 'r': sb_putc(sb, '\r'); break;
+    case '\\': sb_putc(sb, '\\'); break;
+    case '"': sb_putc(sb, '"'); break;
+    case '0': sb_putc(sb, '\0'); break;
+    case 'x': {
+        int h1 = hexval(lx_getc(lx)), h2 = hexval(lx_getc(lx));
+        if (h1 < 0 || h2 < 0) fatal_at(at, "bad \\x escape: write two hex digits, as in \\x1b");
+        sb_putc(sb, (char)(h1 * 16 + h2));
+        break;
+    }
+    case '`':
+        if (tmpl) { sb_putc(sb, '`'); break; }
+        /* fallthrough */
+    default:
+        if (tmpl && (e == '{' || e == '}'))
+            fatal_at(at, "unknown escape '\\%c': a template writes a brace as '%c%c'", e, e, e);
+        if (e >= 0x21 && e < 0x7f)
+            fatal_at(at, "unknown escape '\\%c': write '\\\\%c' for a backslash and '%c' "
+                         "(%s escapes \\n \\t \\r \\\\ \\\" \\0 \\xHH%s)",
+                     e, e, e, tmpl ? "a template" : "a string", tmpl ? " \\`" : "");
+        fatal_at(at, "unknown escape: a backslash must be followed by n t r \\\\ \" 0 x%s; "
+                     "write '\\\\' for a backslash", tmpl ? " `" : "");
+    }
+}
+
 /* Scan the literal text of a template literal up to the next hole or the
    closing backtick. `opening` is true when the caller just consumed the opening
    '`', false when it consumed the '}' that ended a hole.
 
-   A template is RAW: backslash is an ordinary byte and a newline is kept
-   verbatim, which is what makes SQL, regexes, paths and multi-line text
-   pleasant. The only escapes are '{{' and '}}'. A bare '}' is an error so the
-   two stay symmetric and a typo does not pass silently. */
+   A newline is kept verbatim, which is what makes SQL and multi-line text
+   pleasant. Backslash escapes are those of a "..." string (scan_escape), and
+   '{{' and '}}' write a brace. A bare '}' is an error so the two stay
+   symmetric and a typo does not pass silently. */
 static void scan_tstr_chunk(Lexer *lx, Token *t, bool opening) {
     SBuf sb;
     sb_init(&sb);
@@ -103,6 +139,7 @@ static void scan_tstr_chunk(Lexer *lx, Token *t, bool opening) {
             fatal_at(at, "unmatched '}' in template literal — write '}}' for a "
                          "literal '}', or close the template with a backtick");
         }
+        if (ch == '\\') { scan_escape(lx, &sb, true); continue; }
         if (ch == '`') {
             /* An opening backtick that reaches its close without ever opening a
                hole is a plain literal; it never touched tdepth, so don't pop. */
@@ -191,24 +228,8 @@ static void scan(Lexer *lx, Token *t) {
             int ch = lx_getc(lx);
             if (!ch || ch == '\n') fatal_at(t->loc, "unterminated string literal");
             if (ch == '"') break;
-            if (ch == '\\') {
-                int e = lx_getc(lx);
-                switch (e) {
-                case 'n': sb_putc(&sb, '\n'); break;
-                case 't': sb_putc(&sb, '\t'); break;
-                case 'r': sb_putc(&sb, '\r'); break;
-                case '\\': sb_putc(&sb, '\\'); break;
-                case '"': sb_putc(&sb, '"'); break;
-                case '0': sb_putc(&sb, '\0'); break;
-                case 'x': {
-                    int h1 = hexval(lx_getc(lx)), h2 = hexval(lx_getc(lx));
-                    if (h1 < 0 || h2 < 0) fatal_at(t->loc, "bad \\x escape");
-                    sb_putc(&sb, (char)(h1 * 16 + h2));
-                    break;
-                }
-                default: fatal_at(t->loc, "unknown escape '\\%c'", e);
-                }
-            } else sb_putc(&sb, (char)ch);
+            if (ch == '\\') scan_escape(lx, &sb, false);
+            else sb_putc(&sb, (char)ch);
         }
         t->kind = T_STRING;
         t->sval = arena_strndup(&g_arena, sb.data, sb.len);

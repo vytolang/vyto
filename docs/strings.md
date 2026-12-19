@@ -198,18 +198,21 @@ on a six-part string.
 Four things to know:
 
 - **A `"..."` string never interpolates.** Braces in a double-quoted string mean
-  nothing special, which is what keeps JSON, regex quantifiers like `\d{3}`, and
+  nothing special, which is what keeps JSON, regex quantifiers like `{3}`, and
   `vyto/intl`'s MessageFormat working unchanged.
-- **A backtick string is raw.** Backslash is an ordinary byte — `` `C:\Users` ``
-  and `` `\d+\.\d+` `` need no doubling — and there are no `\n`/`\t`/`\xHH`
-  escapes. Use `"..."` when you want those, or a real newline:
+- **A backtick string takes the same escapes as a `"..."` string** — `\n`, `\t`,
+  `\r`, `\\`, `\"`, `\0`, `\xHH` — plus `` \` `` for a backtick, so
+  `` `a\r\n` `` and `"a\r\n"` are the same bytes. Any other escape is a compile
+  error, in both: a regex or a Windows path doubles its backslashes,
+  `` `^\\d+$` ``, `` `C:\\Users\\{name}` ``. A newline in the source is kept:
   ```js
   let sql = `SELECT id, name
   FROM users
   WHERE age > {min}`;          // the newlines are literal
   ```
-  A consequence: a literal backtick cannot appear inside one. Use `"..."`, which
-  can hold a backtick, and concatenate.
+  Before 2026-12-18 templates were raw (`` `a\n` `` was a backslash and an `n`);
+  a template that relied on that now fails to compile instead of changing
+  meaning, except for the escapes above.
 - **`{{` and `}}` are the brace escapes**, and both are required — a bare `}` is
   an error, so the two stay symmetric and a typo is caught rather than accepted.
   `` `{{"id": {id}}}` `` produces `{"id": 42}`.
