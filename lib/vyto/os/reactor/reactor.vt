@@ -5,6 +5,7 @@
 //     rx.watch(sock.fd as int, POLL_READ, (fd, ev) => { ... return true; });
 //     rx.after(500, () => { print("half a second"); });
 //     rx.run();                                  // blocks until stop()
+//     rx.close();          // drops the callbacks; one that captures rx is a cycle
 //
 // There is no scheduler, no futures, no coroutines and no compiler support:
 // a callback runs to completion on the loop's own thread, so a blocking call
@@ -538,15 +539,29 @@ export class Reactor {
     // the loop's own stack.
     fn stop() { this.running = false; }
 
-    // Close the self-pipe. Not a deinit: a Reactor is normally dropped when the
-    // program is ending, and an explicit close is what a long-lived process
-    // that builds and discards reactors needs.
+    // Close the self-pipe and let go of every callback: watches, timers,
+    // signal routes, onWake and the waiter. The reactor is empty afterwards.
+    //
+    // Call it when the loop is finished with. A callback that captures its own
+    // reactor — `rx.after(4000, () => { rx.stop(); })` is the usual shape — is
+    // a cycle (reactor -> timer -> closure -> reactor) that refcounting never
+    // frees, and the deinit below cannot break it, because a deinit never runs
+    // on an object a cycle keeps alive. Dropping the callbacks here does.
+    //
+    // The fds it watched stay open: the reactor never owned them.
     fn close() {
-        if (this.wake_r < 0) { return; }
-        this.unwatch(this.wake_r);
-        vwake_close(this.wake_r as i32, this.wake_w as i32);
-        this.wake_r = -1;
-        this.wake_w = -1;
+        for (let fd in 0..this.hi_fd + 1) { this.unwatch(fd); }   // the wake pipe too
+        if (this.wake_r >= 0) {
+            vwake_close(this.wake_r as i32, this.wake_w as i32);
+            this.wake_r = -1;
+            this.wake_w = -1;
+        }
+        this.timers.clear();
+        this.ntimers = 0;
+        this.sig_nums = [];
+        this.sig_cbs = [];
+        this.on_wake = null;
+        this.waiter = null;
     }
 
     fn watch_count(): int { return this.nwatch; }
