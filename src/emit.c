@@ -333,10 +333,36 @@ static bool ex_runs_code(Expr *e) {
 static bool ex_settled(Expr *e) {
     switch (e->kind) {
     case EX_INT: case EX_FLOAT: case EX_STR: case EX_BOOL: case EX_NULL: case EX_THIS: return true;
-    case EX_IDENT: return e->local != NULL;
+    case EX_IDENT: return e->local != NULL || e->ref == REF_CONST || e->ref == REF_GLOBAL_FN;
     default: return false;
     }
 }
+
+/* An expression that reads temp `t`, holding a value of type `t`: what a
+   builtin reads in place of an argument stored first (builtin_in_order). */
+static Expr *temp_ref(const char *t, Type *ty, Loc loc) {
+    Local *l = NEW(Local);
+    l->name = t;
+    l->cname = t;
+    l->type = ty;
+    Expr *x = NEW(Expr);
+    x->kind = EX_IDENT;
+    x->ref = REF_LOCAL;
+    x->local = l;
+    x->type = ty;
+    x->loc = loc;
+    return x;
+}
+
+/* A builtin's receiver and arguments, left to right. Each builtin case
+   emits its own C call, whose argument order C leaves open, so when the
+   order could show (one of them runs code and another is not settled), the
+   receiver when it runs code, then each argument that is not settled, is
+   stored in a temp in order through em->argseq (the call is wrapped in it,
+   see EX_CALL), and the case reads the temps. A closure literal stays in
+   place: some builtins inline it. Returns the arguments to use; `*recv` may
+   be replaced too. */
+static Expr **builtin_in_order(Em *em, Expr *e, Expr **recv);
 
 /* Would C's choice of operand order change what `e` computes? */
 static bool bin_order_shows(Expr *e) {
@@ -600,6 +626,43 @@ static char *emit_hof(Em *em, Expr *e, Expr *recv, bool *fresh) {
     }
 }
 
+static bool order_keeps(Expr *x) { return ex_settled(x) || x->kind == EX_ARROW; }
+
+static Expr **builtin_in_order(Em *em, Expr *e, Expr **recv) {
+    int n = e->nargs;
+    Expr *r = *recv;
+    /* the operands in order: the receiver (if any), then the arguments */
+    Expr *ops[64];
+    int k = 0;
+    if (r) ops[k++] = r;
+    for (int i = 0; i < n && k < 64; i++) ops[k++] = e->args[i];
+    bool shows = false;
+    for (int i = 0; i < k && !shows; i++) {
+        if (!ex_runs_code(ops[i])) continue;
+        for (int j = 0; j < k; j++)
+            if (j != i && !order_keeps(ops[j])) shows = true;
+    }
+    if (!shows) return e->args;
+    bool code = r && ex_runs_code(r);
+    if (r && code) {
+        const char *t = newtemp(em, r->type, false);
+        char *set = arena_printf(&g_arena, "%s = %s", t, ex_b(em, r));
+        em->argseq = em->argseq ? arena_printf(&g_arena, "%s, %s", em->argseq, set) : set;
+        *recv = temp_ref(t, r->type, r->loc);
+    }
+    Expr **out = arena_alloc(&g_arena, sizeof(Expr *) * (size_t)(n ? n : 1));
+    for (int i = 0; i < n; i++) {
+        Expr *x = e->args[i];
+        out[i] = x;
+        if (order_keeps(x)) continue;
+        const char *t = newtemp(em, x->type, false);
+        char *set = arena_printf(&g_arena, "%s = %s", t, ex_b(em, x));
+        em->argseq = em->argseq ? arena_printf(&g_arena, "%s, %s", em->argseq, set) : set;
+        out[i] = temp_ref(t, x->type, x->loc);
+    }
+    return out;
+}
+
 static char *emit_call(Em *em, Expr *e, bool *fresh) {
     *fresh = type_is_ref(e->type);
 
@@ -622,8 +685,8 @@ static char *emit_call(Em *em, Expr *e, bool *fresh) {
     }
 
     if (e->ref == REF_BUILTIN) {
-        Expr **a = e->args;
         Expr *recv = e->lhs && e->lhs->kind == EX_MEMBER ? e->lhs->lhs : NULL;
+        Expr **a = builtin_in_order(em, e, &recv);
         switch ((BuiltinKind)e->builtin) {
         case B_ENUM_NAME: {
             /* One lookup function per enum, written into aux on first use, so an
