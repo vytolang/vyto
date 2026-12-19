@@ -1,0 +1,276 @@
+// vyto/ui/calendar: DatePicker, a month of days to tap.
+//
+// One date, or two (a stay, a hire): with `ranged(true)` taps alternate:
+// a start, then its end, and the days between are shaded. An end tap on or
+// before the start moves the start instead. A new start keeps an end still
+// after it, so a start tap alone can shorten a range. `next_is_end(false)`
+// makes the next tap a start (an app calls it when its "From" field takes
+// focus). Dates are
+// "YYYY-MM-DD" strings, so they sort and compare as text.
+//
+//     let dp = new DatePicker("2026-12-19").ranged(true).earliest("2026-12-19");
+//     dp.onChange = (first, last) => { print(first + ".." + last); };
+//
+// The arrows (and Page Up / Page Down) change the month; days of the months
+// either side are shown muted, and a tap on one moves there. The widget
+// never draws hover, so it costs nothing while the pointer moves over it.
+import { Widget, Theme, Size, Painter, WEIGHT } from "vyto/ui/core";
+import { Rect, contains, mix, KEY_PAGEUP, KEY_PAGEDOWN } from "vyto/surface";
+import { str_cmp } from "vyto/util/text";
+
+const MONTH_NAMES: string = "January February March April May June July August September October November December";
+const DAY_NAMES: string = "Su Mo Tu We Th Fr Sa";
+
+// Header, weekday row and a day cell, in dp before the widget's scale.
+const CAL_HEAD: float = 40.0;
+const CAL_WEEK: float = 26.0;
+const CAL_CELL: float = 40.0;
+
+// Days in month `m` (1-12) of year `y`.
+export fn days_in_month(y: int, m: int): int {
+    if (m == 2) {
+        if ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) { return 29; }
+        return 28;
+    }
+    if (m == 4 || m == 6 || m == 9 || m == 11) { return 30; }
+    return 31;
+}
+
+// 0 = Sunday ... 6 = Saturday (Sakamoto's method, proleptic Gregorian).
+export fn weekday_of(y: int, m: int, d: int): int {
+    let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let yy = y;
+    if (m < 3) { yy -= 1; }
+    return (yy + yy / 4 - yy / 100 + yy / 400 + t[m - 1] + d) % 7;
+}
+
+fn two(n: int): string {
+    if (n < 10) { return `0{n}`; }
+    return `{n}`;
+}
+
+// "YYYY-MM-DD" from its parts.
+export fn ymd_of(y: int, m: int, d: int): string {
+    let ys = `{y}`;
+    while (ys.len < 4) { ys = "0" + ys; }
+    return ys + "-" + two(m) + "-" + two(d);
+}
+
+// Whether `s` is a real "YYYY-MM-DD" date.
+export fn is_ymd(s: string): bool {
+    if (s.len != 10 || s.char_at(4) != "-" || s.char_at(7) != "-") { return false; }
+    for (let i in 0..10) {
+        if (i == 4 || i == 7) { continue; }
+        let c = s.char_at(i);
+        if (!"0123456789".contains(c)) { return false; }
+    }
+    let m = s.slice(5, 7).to_int();
+    let d = s.slice(8, 10).to_int();
+    return m >= 1 && m <= 12 && d >= 1 && d <= days_in_month(s.slice(0, 4).to_int(), m);
+}
+
+export class DatePicker extends Widget {
+    first: string;        // the date picked, or a range's start; "" none
+    last: string;         // a range's end; "" until it is picked
+    range: bool;          // two dates: start, then end
+    want_end: bool;       // a range's next tap sets its end
+    today: string;        // ringed; "" none
+    min: string;          // days before it cannot be picked; "" none
+    view_y: int;          // the month on screen
+    view_m: int;
+    week_start: int;      // 0 Sunday, 1 Monday (the default)
+    onChange: fn(string, string);   // (first, last) after a tap
+
+    // `today` is "YYYY-MM-DD": the month shown first, and ringed.
+    fn init(today: string) {
+        super.init();
+        this.first = "";
+        this.last = "";
+        this.range = false;
+        this.want_end = false;
+        this.today = "";
+        this.min = "";
+        this.view_y = 2000;
+        this.view_m = 1;
+        this.week_start = 1;
+        this.focusable = true;
+        if (is_ymd(today)) {
+            this.today = today;
+            this.show_month(today.slice(0, 4).to_int(), today.slice(5, 7).to_int());
+        }
+    }
+
+    builder fn ranged(on: bool) { this.range = on; return this; }
+    builder fn earliest(d: string) { this.min = d; return this; }
+    builder fn weeks_from(day: int) { this.week_start = day % 7; return this; }
+
+    override fn shows_hover(): bool { return false; }
+
+    // The dates shown as picked; the month moves to `first`'s. A date that
+    // is not "YYYY-MM-DD" is taken as none, so half-typed text is harmless.
+    fn set_dates(first: string, last: string) {
+        this.first = "";
+        this.last = "";
+        if (is_ymd(first)) {
+            this.first = first;
+            this.show_month(first.slice(0, 4).to_int(), first.slice(5, 7).to_int());
+            if (this.range && is_ymd(last) && str_cmp(last, first) > 0) { this.last = last; }
+        }
+        this.want_end = this.range && this.first != "" && this.last == "";
+        this.invalidate();
+    }
+
+    // Whether the next tap sets the end (a range with a start only).
+    fn next_is_end(on: bool) { this.want_end = on && this.range && this.first != ""; }
+
+    fn show_month(y: int, m: int) {
+        let yy = y;
+        let mm = m;
+        while (mm < 1) { mm += 12; yy -= 1; }
+        while (mm > 12) { mm -= 12; yy += 1; }
+        if (yy < 1) { yy = 1; mm = 1; }
+        if (yy > 9999) { yy = 9999; mm = 12; }
+        this.view_y = yy;
+        this.view_m = mm;
+        this.invalidate();
+    }
+
+    fn month_title(): string { return MONTH_NAMES.split(" ")[this.view_m - 1] + ` {this.view_y}`; }
+
+    override fn measure(s: Painter, th: Theme): Size {
+        return Size(this.dp(7.0 * CAL_CELL), this.dp(CAL_HEAD + CAL_WEEK + 6.0 * CAL_CELL));
+    }
+
+    fn cell_w(): float { return this.bounds.w / 7.0; }
+    fn cell_h(): float {
+        let h = (this.bounds.h - this.dp(CAL_HEAD + CAL_WEEK)) / 6.0;
+        if (h < 1.0) { return 1.0; }
+        return h;
+    }
+    fn prev_rect(): Rect { return Rect(this.bounds.x, this.bounds.y, this.dp(CAL_HEAD), this.dp(CAL_HEAD)); }
+    fn next_rect(): Rect {
+        return Rect(this.bounds.x + this.bounds.w - this.dp(CAL_HEAD), this.bounds.y, this.dp(CAL_HEAD), this.dp(CAL_HEAD));
+    }
+
+    // The date in grid cell `i` (0-41): the grid starts on the week's
+    // first day on or before the 1st, so it spills into the months either side.
+    fn date_at(i: int): string {
+        let lead = (weekday_of(this.view_y, this.view_m, 1) - this.week_start + 7) % 7;
+        let d = i - lead + 1;
+        let y = this.view_y;
+        let m = this.view_m;
+        if (d < 1) {
+            m -= 1;
+            if (m < 1) { m = 12; y -= 1; }
+            d += days_in_month(y, m);
+        } else if (d > days_in_month(y, m)) {
+            d -= days_in_month(y, m);
+            m += 1;
+            if (m > 12) { m = 1; y += 1; }
+        }
+        if (y < 1) { return ""; }
+        return ymd_of(y, m, d);
+    }
+
+    fn cell_rect(i: int): Rect {
+        let top = this.bounds.y + this.dp(CAL_HEAD + CAL_WEEK);
+        return Rect(this.bounds.x + ((i % 7) as float) * this.cell_w(), top + ((i / 7) as float) * this.cell_h(),
+                    this.cell_w(), this.cell_h());
+    }
+
+    fn can_pick(d: string): bool { return d != "" && (this.min == "" || str_cmp(d, this.min) >= 0); }
+
+    // A tap on day `d`: one date; or a range's start, then its end.
+    fn pick(d: string) {
+        if (!this.can_pick(d)) { return; }
+        if (this.range && this.want_end && this.first != "" && str_cmp(d, this.first) > 0) {
+            this.last = d;
+            this.want_end = false;
+        } else {
+            this.first = d;
+            if (this.last != "" && str_cmp(this.last, d) <= 0) { this.last = ""; }
+            this.want_end = this.range;
+        }
+        let ym = d.slice(0, 7);
+        if (ym != ymd_of(this.view_y, this.view_m, 1).slice(0, 7)) {
+            this.show_month(d.slice(0, 4).to_int(), d.slice(5, 7).to_int());
+        }
+        this.invalidate();
+        if (this.onChange != null) { this.onChange(this.first, this.last); }
+    }
+
+    override fn on_click(x: int, y: int): bool {
+        if (contains(this.prev_rect(), x, y)) { this.show_month(this.view_y, this.view_m - 1); return true; }
+        if (contains(this.next_rect(), x, y)) { this.show_month(this.view_y, this.view_m + 1); return true; }
+        for (let i in 0..42) {
+            if (contains(this.cell_rect(i), x, y)) { this.pick(this.date_at(i)); return true; }
+        }
+        return true;
+    }
+
+    override fn on_key(k: int, ch: string): bool {
+        if (k == KEY_PAGEUP) { this.show_month(this.view_y, this.view_m - 1); return true; }
+        if (k == KEY_PAGEDOWN) { this.show_month(this.view_y, this.view_m + 1); return true; }
+        return false;
+    }
+
+    // A chevron pointing left (dir -1) or right (1), centred in `r`.
+    fn chevron(s: Painter, r: Rect, dir: float, col: int) {
+        let cx = r.x + r.w / 2.0;
+        let cy = r.y + r.h / 2.0;
+        let a = this.dp(5.0);
+        for (let t in 0..2) {
+            let o = (t as float) * 0.7;
+            // the tip at cx + dir * a / 2
+            s.line(cx - dir * a / 2.0 + o, cy - a, cx + dir * a / 2.0 + o, cy, col);
+            s.line(cx + dir * a / 2.0 + o, cy, cx - dir * a / 2.0 + o, cy + a, col);
+        }
+    }
+
+    override fn render(s: Painter, th: Theme) {
+        let b = this.bounds;
+        let head = Rect(b.x, b.y, b.w, this.dp(CAL_HEAD));
+        s.push_font(this.dp(16.0), WEIGHT.BOLD);
+        s.text_center(head, this.month_title(), th.on_surface);
+        s.pop_font();
+        this.chevron(s, this.prev_rect(), -1.0, th.on_surface);
+        this.chevron(s, this.next_rect(), 1.0, th.on_surface);
+        let names = DAY_NAMES.split(" ");
+        s.push_font(this.dp(12.0), WEIGHT.MED);
+        for (let c in 0..7) {
+            let r = Rect(b.x + (c as float) * this.cell_w(), b.y + this.dp(CAL_HEAD), this.cell_w(), this.dp(CAL_WEEK));
+            s.text_center(r, names[(c + this.week_start) % 7], th.on_surface_muted);
+        }
+        s.pop_font();
+        let band = mix(th.surface_raised, th.primary, 0.18);
+        let inset = this.dp(3.0);
+        s.push_font(this.dp(15.0), WEIGHT.REG);
+        for (let i in 0..42) {
+            let d = this.date_at(i);
+            if (d == "") { continue; }
+            let r = this.cell_rect(i);
+            let ends = d == this.first || d == this.last;
+            // the nights between a range's ends, joined into one band
+            if (this.last != "" && str_cmp(d, this.first) >= 0 && str_cmp(d, this.last) <= 0) {
+                let bx = r.x;
+                let bw = r.w;
+                if (d == this.first) { bx = r.x + r.w / 2.0; bw = r.w / 2.0; }
+                if (d == this.last) { bw = r.w / 2.0; }
+                s.fill(Rect(bx, r.y + inset, bw, r.h - 2.0 * inset), band);
+            }
+            let dot = Rect(r.x + inset, r.y + inset, r.w - 2.0 * inset, r.h - 2.0 * inset);
+            let rad = dot.h / 2.0;
+            if (dot.w < dot.h) { rad = dot.w / 2.0; }
+            if (ends) { s.fill_round(dot, rad, th.primary); }
+            else if (d == this.today) { s.stroke_round(dot, rad, this.dp(1.5), th.primary); }
+            let col = th.on_surface;
+            if (ends) { col = th.on_primary; }
+            else if (!this.can_pick(d)) { col = th.disabled_fg; }
+            else if (d.slice(5, 7).to_int() != this.view_m) { col = th.on_surface_muted; }
+            s.text_center(r, `{d.slice(8, 10).to_int()}`, col);
+        }
+        s.pop_font();
+    }
+
+    override fn drop_handlers() { this.onChange = null; }
+}
