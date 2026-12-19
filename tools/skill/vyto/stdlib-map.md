@@ -14,7 +14,7 @@ readlines listdir isdir writefile appendfile args is_release byte_comp cthunk`.
 |---|---|---|
 | Build a string in a loop | `vyto/util/text` | `stringBuilder(cap)`, `.append/.appendInt/.toString()`. Also `charCount`, `strip_prefix`, `equals_ignore_case`, `str_cmp` |
 | printf-style / number formatting | `vyto/util/fmt` | `fixed(x, 2)`, `hex(n)`, `pad`, `commas`. Use them inside a template hole |
-| Parse numbers without panicking | `vyto/util/parse` | `parse_int(s, out)`, where `out: int[]` holds the result |
+| Parse numbers without panicking | built in | `s.to_int_or(d)`, `s.is_int()`; `vyto/util/parse`'s `parse_int(s, out)` when no default fits |
 | Validate user input | `vyto/validator` | `v.check(s).asInt().between(1, 99)` |
 | Regex (PCRE2, vendored) | `vyto/regex` | `rx_test`, `rx_find_all`, `rx_replace_all`, `Regex`. Use `rx_quote` on user text |
 | Unicode-correct text | `vyto/intl/unicode` | graphemes, case folding, normalization |

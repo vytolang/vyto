@@ -487,6 +487,12 @@ VtArray *vt_str_split(VtString *s, VtString *sep);
 VtArray *vt_str_lines(VtString *s);
 int64_t vt_str_to_int(VtString *s, const char *file, int line);
 double vt_str_to_float(VtString *s, const char *file, int line);
+/* The strict, non-panicking forms: the whole string, no whitespace, no
+   overflow, no "1." or ".5", and a float must be finite. */
+bool vt_str_is_int(VtString *s);
+bool vt_str_is_float(VtString *s);
+int64_t vt_str_to_int_or(VtString *s, int64_t dflt);
+double vt_str_to_float_or(VtString *s, double dflt);
 double vt_str_to_float_at(VtString *s, int64_t lo, int64_t hi, const char *file, int line); /* parse [lo,hi), no alloc */
 
 /* ---- array builtin-method helpers (runtime/vyto_rt_arr.c) ---- */

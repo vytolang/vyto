@@ -67,7 +67,8 @@ find_index any all reduce sort`. Map methods: `set get has remove get_or keys
 values is_empty clear merge`, plus `.len`. String methods: `contains
 starts_with ends_with index_of last_index_of count char_at slice to_upper
 to_lower trim trim_start trim_end repeat pad_start pad_end replace reverse
-split lines to_int to_float is_empty cstr`. The full list with signatures is in
+split lines to_int to_float is_int is_float to_int_or to_float_or is_empty
+cstr compare`. The full list with signatures is in
 `docs/builtins.md`.
 
 ## Structs, classes, enums

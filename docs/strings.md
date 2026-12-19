@@ -151,11 +151,22 @@ For first-only, use `text.replace_first` (§5). For pattern replacement, `vyto/r
 | `s.to_int()` | **Panics.** Allows surrounding whitespace and a leading `+`/`-`; panics on trailing characters and on overflow. |
 | `s.to_float()` | **Panics** on anything unparseable. |
 | `s.to_float_at(lo, hi)` | Parses the slice `[lo, hi)` without allocating. |
+| `s.is_int()`, `s.is_float()` | `false`. The strict grammar: the whole string, no whitespace, no overflow, no `1.` or `.5`, a float finite. |
+| `s.to_int_or(d)`, `s.to_float_or(d)` | `d`, with the same grammar. |
 
-Those panic because a malformed number in a literal is a bug. When the input is
-*data* — a config file, a CLI flag, a form field — use the non-panicking
-versions in `vyto/util/parse`, which follow the library-wide "panic hard, sentinel
-soft" rule:
+`to_int` and `to_float` panic because a malformed number in a literal is a bug.
+When the input is *data* — a config file, a CLI flag, a form field — use the
+checked forms, which need no import:
+
+```js
+let port = flag.trim().to_int_or(8080);
+if (!qty.is_int()) { complain(); return; }
+let n = qty.to_int();                          // cannot panic: is_int() said so
+```
+
+When no default can stand for "missing", `vyto/util/parse` reports success
+separately, with the same grammar, following the library-wide "panic hard,
+sentinel soft" rule:
 
 ```js
 import { parse_int, parse_float, parse_bool } from "vyto/util/parse";
@@ -580,7 +591,8 @@ Use `foldCase` or a `Collator` for case-insensitive comparison of real text;
 | Case-insensitive compare, ASCII | `text.equals_ignore_case` |
 | Case-insensitive compare, real text | `unicode.foldCase` or a `Collator` |
 | Parse a number you trust | `s.to_int()` |
-| Parse a number from a user | `parse_int(s, out)` from `vyto/util/parse` |
+| Parse a number from a user | `s.to_int_or(d)`, or `s.is_int()` then `s.to_int()` |
+| ...and tell "missing" from any value | `parse_int(s, out)` from `vyto/util/parse` |
 | Check *and* convert user input | `vyto/validator` — `v.check(s).asInt().between(1, 99)` |
 | "Is this an email / URL / date?" | `vyto/validator` — and see its notes on why `url()` and `isoDate()` are stricter than the parsers |
 | Build a string in a loop | `text.stringBuilder(cap)` |

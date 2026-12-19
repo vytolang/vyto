@@ -1032,6 +1032,16 @@ static char *emit_call(Em *em, Expr *e, bool *fresh) {
         case B_STR_TO_FLOAT:
             return arena_printf(&g_arena, "vt_str_to_float(%s, \"%s\", %d)", guard_recv(em, recv, "to_float()", e->loc),
                                 c_escape(e->loc.file, strlen(e->loc.file)), e->loc.line);
+        case B_STR_IS_INT:
+            return arena_printf(&g_arena, "vt_str_is_int(%s)", guard_recv(em, recv, "is_int()", e->loc));
+        case B_STR_IS_FLOAT:
+            return arena_printf(&g_arena, "vt_str_is_float(%s)", guard_recv(em, recv, "is_float()", e->loc));
+        case B_STR_TO_INT_OR:
+            return arena_printf(&g_arena, "vt_str_to_int_or(%s, %s)",
+                                guard_recv(em, recv, "to_int_or()", e->loc), ex_v(em, a[0], NULL));
+        case B_STR_TO_FLOAT_OR:
+            return arena_printf(&g_arena, "vt_str_to_float_or(%s, %s)",
+                                guard_recv(em, recv, "to_float_or()", e->loc), ex_v(em, a[0], NULL));
         case B_STR_TO_FLOAT_AT:
             return arena_printf(&g_arena, "vt_str_to_float_at(%s, %s, %s, \"%s\", %d)",
                                 ex_b(em, recv), ex_v(em, e->args[0], NULL), ex_v(em, e->args[1], NULL),

@@ -2126,6 +2126,29 @@ static Type *check_call(Ctx *c, Expr *e, Type *expected) {
                 e->ref = REF_BUILTIN; e->builtin = B_STR_TO_FLOAT;
                 return e->type = ty_float();
             }
+            /* The checked forms: is_int()/is_float() say whether the whole
+               string is a number in the strict grammar (no whitespace, no
+               overflow), so a true answer means to_int()/to_float() cannot
+               panic; to_int_or(d)/to_float_or(d) return d instead of
+               panicking. */
+            if (n == intern("is_int") || n == intern("is_float")) {
+                if (e->nargs != 0) fatal_at(e->loc, "%s takes no arguments", n);
+                e->ref = REF_BUILTIN;
+                e->builtin = n == intern("is_int") ? B_STR_IS_INT : B_STR_IS_FLOAT;
+                return e->type = ty_bool();
+            }
+            if (n == intern("to_int_or") || n == intern("to_float_or")) {
+                bool isf = n == intern("to_float_or");
+                if (e->nargs != 1)
+                    fatal_at(e->loc, "%s takes 1 argument: the value to use when the string "
+                                     "is not a number, e.g. s.%s(%s)", n, n, isf ? "0.0" : "0");
+                Type *want_t = isf ? ty_float() : ty_int();
+                check_expr(c, e->args[0], want_t);
+                want(c, e->args[0], want_t, isf ? "to_float_or default" : "to_int_or default");
+                e->ref = REF_BUILTIN;
+                e->builtin = isf ? B_STR_TO_FLOAT_OR : B_STR_TO_INT_OR;
+                return e->type = want_t;
+            }
             /* to_float_at(lo, hi): parse a float from the byte range [lo, hi)
                in place, no substring allocation. */
             if (n == intern("to_float_at")) {

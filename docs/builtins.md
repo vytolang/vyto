@@ -227,12 +227,17 @@ Note `split` and `lines` disagree about trailing separators, deliberately —
 |---|---|
 | `to_int(): int` | **Panics** on text that is not a number. |
 | `to_float(): float` | **Panics** likewise. |
+| `is_int(): bool` | Is the whole string an `int`: `[+-]?digits`, no whitespace, no overflow. When true, `to_int()` cannot panic. |
+| `is_float(): bool` | `[+-]?digits[.digits][(e\|E)[+-]digits]`, no whitespace, finite. Not `1.`, `.5`, `inf` or `nan`. |
+| `to_int_or(d: int): int` | The number, or `d` when `is_int()` is false. Never panics. |
+| `to_float_or(d: float): float` | The number, or `d` when `is_float()` is false. Never panics. |
 | `to_float_at(lo: int, hi: int): float` | Parses from the byte range in place, with no substring allocation — for a parser in a hot loop. |
 | `cstr(): cstring` | A NUL-terminated view for C. Cannot represent an embedded NUL. |
 
 > **`to_int` aborts the process on bad text.** That is wrong for anything a user
-> typed. `vyto/util/parse`'s `parse_int` / `parse_float` / `parse_bool` return
-> a success flag instead, and exist for exactly this.
+> typed: use `s.to_int_or(d)`, or test `s.is_int()` first. `vyto/util/parse`'s
+> `parse_int` / `parse_float` (same grammar) and `parse_bool` return a success
+> flag, for when no default can stand for "missing".
 
 Concatenation with `+` accepts any string-convertible operand, so
 `"n=" + 42` works. But **`s = s + x` in a loop is O(n²)** — use
@@ -413,6 +418,8 @@ pad_end(w: int, fill: string): string
 replace(old: string, new: string): string
 split(sep: string): string[]            lines(): string[]
 to_int(): int               to_float(): float
+is_int(): bool              is_float(): bool
+to_int_or(d: int): int      to_float_or(d: float): float
 to_float_at(lo: int, hi: int): float    cstr(): cstring
 
 // array

@@ -16,7 +16,7 @@ compiling each mistake. Find the message, then apply the fix.
 | `type mismatch in let: expected float, got int` | `let y: float = n;` where `n` is an int variable | `n as float`. A bare literal (`let x: float = 3;`) is accepted |
 | `type mismatch in argument: expected string, got int` | `print(genericFn(...))`; also any string parameter given an int | wrap it in `str(...)`, or use `+ ""` or a template |
 | `strings have no '<': write …` | `a < b` (or `>`, `<=`, `>=`) on strings | what the message says: `a.is_bytes_less_than(b)`, `a.compare(b) <= 0`, or the `is_char_…` pair to ignore case |
-| `cannot compare int and string` | `n == "1"` | convert one side: `str(n) == "1"`, or `s.to_int()` (which panics on bad input) |
+| `cannot compare int and string` | `n == "1"` | convert one side: `str(n) == "1"`, or `s.to_int_or(d)` |
 | `strings have no method 'len'` | `s.len()` | `.len` is a field: `s.len`. The same for arrays and maps |
 | `strings have no method 'size'` (or any other name) | the method doesn't exist | see the method list in syntax.md or `docs/builtins.md` |
 | `function 'f' must return a value on every path` | an `if` with no final `return` | add a trailing `return`. An exhaustive `switch` with returns in every arm also counts |

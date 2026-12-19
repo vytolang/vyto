@@ -330,6 +330,64 @@ double vt_str_to_float(VtString *s, const char *file, int line) {
     return str_to_float_core(s->data, 0, s->len, file, line);
 }
 
+/* [+-]?digits, the whole string, within int64. Writes *out only on success. */
+static bool str_int_strict(const char *d, int64_t n, int64_t *out) {
+    int64_t i = 0;
+    bool neg = false;
+    if (i < n && (d[i] == '+' || d[i] == '-')) { neg = d[i] == '-'; i++; }
+    if (i >= n) return false;
+    uint64_t v = 0, lim = neg ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
+    for (; i < n; i++) {
+        if (d[i] < '0' || d[i] > '9') return false;
+        uint64_t dg = (uint64_t)(d[i] - '0');
+        if (v > (lim - dg) / 10) return false;
+        v = v * 10 + dg;
+    }
+    if (out) *out = neg ? (v == (uint64_t)INT64_MAX + 1 ? INT64_MIN : -(int64_t)v) : (int64_t)v;
+    return true;
+}
+
+/* [+-]?digits[.digits][(e|E)[+-]digits], the whole string, and the value
+   finite. The syntax check runs first, so str_to_float_core never panics. */
+static bool str_float_strict(const char *d, int64_t n, double *out) {
+    int64_t i = 0, k;
+    if (i < n && (d[i] == '+' || d[i] == '-')) i++;
+    for (k = i; i < n && d[i] >= '0' && d[i] <= '9'; i++) {}
+    if (i == k) return false;
+    if (i < n && d[i] == '.') {
+        i++;
+        for (k = i; i < n && d[i] >= '0' && d[i] <= '9'; i++) {}
+        if (i == k) return false;
+    }
+    if (i < n && (d[i] == 'e' || d[i] == 'E')) {
+        i++;
+        if (i < n && (d[i] == '+' || d[i] == '-')) i++;
+        for (k = i; i < n && d[i] >= '0' && d[i] <= '9'; i++) {}
+        if (i == k) return false;
+        /* an exponent past any finite double: refuse before the freestanding
+           loop in str_to_float_core multiplies that many times */
+        if (i - k > 4) return false;
+    }
+    if (i != n) return false;
+    double v = str_to_float_core(d, 0, n, "", 0);
+    if (!(v - v == 0.0)) return false;   /* inf or nan */
+    if (out) *out = v;
+    return true;
+}
+
+bool vt_str_is_int(VtString *s) { return str_int_strict(s->data, s->len, NULL); }
+bool vt_str_is_float(VtString *s) { return str_float_strict(s->data, s->len, NULL); }
+
+int64_t vt_str_to_int_or(VtString *s, int64_t dflt) {
+    int64_t v;
+    return str_int_strict(s->data, s->len, &v) ? v : dflt;
+}
+
+double vt_str_to_float_or(VtString *s, double dflt) {
+    double v;
+    return str_float_strict(s->data, s->len, &v) ? v : dflt;
+}
+
 double vt_str_to_float_at(VtString *s, int64_t lo, int64_t hi, const char *file, int line) {
     if (!s) vt_panic_c(file, line, "to_float_at on null string");
     if (lo < 0 || hi < lo || hi > s->len) vt_panic_c(file, line, "to_float_at range out of bounds");

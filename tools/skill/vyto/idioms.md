@@ -246,8 +246,6 @@ fn main() {
 Return a result object. Keep `panic` for broken invariants.
 
 ```vyto
-import { parse_int } from "vyto/util/parse";
-
 class Parsed {
     ok: bool;
     value: int;
@@ -256,11 +254,11 @@ class Parsed {
 
 fn parsePort(s: string): Parsed {
     let r = new Parsed();
-    let out: int[] = [0];
-    if (!parse_int(s, out)) { r.err = "not a number: " + s; return r; }
-    if (out[0] < 1 || out[0] > 65535) { r.err = "out of range: " + s; return r; }
+    if (!s.is_int()) { r.err = "not a number: " + s; return r; }
+    let n = s.to_int();                     // cannot panic: is_int() said so
+    if (n < 1 || n > 65535) { r.err = "out of range: " + s; return r; }
     r.ok = true;
-    r.value = out[0];
+    r.value = n;
     return r;
 }
 
