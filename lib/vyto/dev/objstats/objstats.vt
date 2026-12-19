@@ -1,0 +1,65 @@
+// vyto/dev/objstats — how many objects of each type are alive, created and freed.
+//
+// The runtime counts every object it makes and frees, by type: always in a
+// debug build (`vytoc run`, `vytoc build` without --release), and in a release
+// build given `--objstats`. A plain release build compiles the counting out,
+// and then these functions report that it is off (obj_live gives -1).
+//
+// For testing only, in debug and release builds alike. The counting slows
+// every allocation and free, so a binary that goes to users is a plain
+// --release build without --objstats, where these calls cost nothing and
+// report "off". Calling them from shipped code is harmless; shipping a build
+// that counts is not.
+//
+//     import { obj_live, obj_stats_print } from "vyto/dev/objstats";
+//
+//     let before = obj_live("Node");
+//     build_and_drop_a_tree();
+//     if (obj_live("Node") != before) { print("Node leaked"); }
+//     obj_stats_print();   // the whole table, on stderr
+//
+// "Alive" means created and not yet freed. A reference cycle is the usual
+// reason a count never comes back down: refcounting cannot free two objects
+// that point at each other, so make the back-reference `weak` (docs/memory.md).
+//
+// The same table without changing the program:
+//
+//     kill -USR1 <pid>              print it now (Linux, macOS)
+//     VYTO_OBJSTATS=5 ./app         print it every 5 seconds, when it changed
+//     VYTO_OBJSTATS=exit ./app      when main returns, list what is still alive
+//     VYTO_OBJSTATS=exit,5 ./app    both
+//
+// Type names are the class name, or string, array, map, closure. What a
+// closure captured is "env file.vt:LINE" (the line that wrote the closure) and
+// a bound method is "bound Class.method"; obj_live("env") adds up every one,
+// and the same for "bound". Constants and function values last the whole
+// program by design and are shown apart, never as alive.
+
+extern "C" {
+    fn vt_objstats_print();
+    fn vt_objstats_enabled(): i32;
+    fn vt_objstats_live(name: cstring): i64;
+    fn vt_objstats_live_total(): i64;
+}
+
+// Print the table on stderr: every type seen so far, most alive first.
+export fn obj_stats_print() {
+    vt_objstats_print();
+}
+
+// True when this build counts objects: a debug build, or --release --objstats.
+export fn obj_stats_enabled(): bool {
+    return vt_objstats_enabled() != 0;
+}
+
+// Objects of type `type_name` alive now: a class name, or "string", "array",
+// "map", "closure", "env", "bound". 0 for a type never made; -1 when counting
+// is off.
+export fn obj_live(type_name: string): int {
+    return vt_objstats_live(type_name.cstr()) as int;
+}
+
+// Objects of every type alive now; -1 when counting is off.
+export fn obj_live_total(): int {
+    return vt_objstats_live_total() as int;
+}

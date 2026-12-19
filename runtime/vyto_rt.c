@@ -375,6 +375,24 @@ static int vt_snprintf(char *buf, size_t n, const char *fmt, ...) {
     return (int)pos;
 }
 
+/* ---- object counts (vyto_rt_objstats.c) ----
+   On in debug builds and --objstats release builds (-DVT_OBJSTATS); never on
+   a freestanding target. Off, every hook below is an empty macro. */
+#if defined(VT_OBJSTATS) && !defined(VT_NO_LIBC)
+#define VT_OS_ON 1
+static void vt_os_made(const VtType *t);
+static void vt_os_freed(const VtType *t);
+static void vt_os_kept(const VtType *t);
+static void vt_objstats_init(void);
+#define VT_OS_MADE(t) vt_os_made(t)
+#define VT_OS_FREED(t) vt_os_freed(t)
+#define VT_OS_KEPT(t) vt_os_kept(t)
+#else
+#define VT_OS_MADE(t) ((void)0)
+#define VT_OS_FREED(t) ((void)0)
+#define VT_OS_KEPT(t) ((void)0)
+#endif
+
 /* ---- core RC ---- */
 
 void *vt_alloc(size_t size, const VtType *type) {
@@ -382,6 +400,7 @@ void *vt_alloc(size_t size, const VtType *type) {
     if (!o) vt_oom();
     o->rc = 1;
     o->type = type;
+    VT_OS_MADE(type);
     return o;
 }
 
@@ -532,6 +551,7 @@ static void vt_weak_on_free(void *target) {
 void vt_release_last(VtObj *o) {
     o->rc = 0;
     if (vt_weak_live) vt_weak_on_free(o);
+    VT_OS_FREED(o->type);
     if (o->type && o->type->deinit) o->type->deinit(o);
     vt_host_free(o);
 }
@@ -549,6 +569,7 @@ void (vt_release)(void *p) {
     if (__atomic_fetch_sub(&o->rc, 1, __ATOMIC_RELEASE) == 1) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (vt_weak_live) vt_weak_on_free(o);
+        VT_OS_FREED(o->type);
         if (o->type && o->type->deinit) o->type->deinit(o);
         vt_host_free(o);
     }
@@ -653,6 +674,9 @@ void vt_set_args(int argc, char **argv) {
 #endif
     g_argc = argc;
     g_argv = argv;
+#ifdef VT_OS_ON
+    vt_objstats_init();
+#endif
 }
 VtArray *vt_args(void) {
     VtArray *a = vt_arr_new(sizeof(VtString *), true);
@@ -823,6 +847,7 @@ static VtString *str_alloc(int64_t len) {
     if (!s) vt_oom();
     s->hdr.rc = 1;
     s->hdr.type = &vt_string_type;
+    VT_OS_MADE(&vt_string_type);
     s->len = len;
     s->data[len] = 0;
     return s;
@@ -837,6 +862,7 @@ VtString *vt_str_new(const char *bytes, int64_t len) {
 VtString *vt_str_immortal(const char *bytes, int64_t len) {
     VtString *s = vt_str_new(bytes, len);
     s->hdr.rc = -1;
+    VT_OS_KEPT(&vt_string_type);
     return s;
 }
 
@@ -1746,3 +1772,4 @@ VtClosure *vt_closure_new(void *fn, VtObj *env) {
 #include "vyto_rt_arr.c"
 #include "vyto_rt_map.c"
 #include "vyto_vfs.c"
+#include "vyto_rt_objstats.c"

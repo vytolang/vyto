@@ -59,6 +59,12 @@ struct VtType {
 void *vt_alloc(size_t size, const VtType *type); /* zeroed, rc = 1 */
 void vt_release(void *p);
 void vt_free_now(void *p);
+/* Objects created / freed / alive per type: runtime/vyto_rt_objstats.c.
+   vt_pin makes an object permanent (never freed, not counted as alive);
+   vt_objstats_exit runs after main returns and reports what is still alive
+   when VYTO_OBJSTATS asks for it. Both are no-ops where counting is off. */
+void *vt_pin(void *p);
+void vt_objstats_exit(void);
 
 /* ---- regions: bump arena for escape-proven-local objects (Phase 2) --------
    Objects allocated from a region carry a negative rc sentinel, so vt_retain /

@@ -1396,7 +1396,9 @@ static char *ex(Em *em, Expr *e, bool *fresh) {
             FnDecl *fd = e->decl->fn;
             *fresh = false; /* the cache owns its reference; consumers retain */
             const char *cv = arena_printf(&g_arena, "%s__c", fn_cname(fd));
-            return arena_printf(&g_arena, "(%s ? %s : (%s = vt_closure_new((void*)%s__w, 0)))",
+            /* pinned: it lives as long as the program, by design, so it is
+               never freed and does not count as alive (vyto_rt_objstats.c) */
+            return arena_printf(&g_arena, "(%s ? %s : (%s = vt_pin(vt_closure_new((void*)%s__w, 0))))",
                                 cv, cv, cv, fn_cname(fd));
         }
         default:
@@ -1427,8 +1429,11 @@ static char *ex(Em *em, Expr *e, bool *fresh) {
             else
                 sb_printf(ax, "    vt_release(((v_%s__bm%d_env*)p)->self);\n", mn, id);
             sb_puts(ax, "}\n");
+            const char *tn = arena_printf(&g_arena, "bound %s.%s",
+                                          is_struct ? m->sowner->name : m->owner->name, m->name);
             sb_printf(ax, "static const VtType v_%s__bm%d_type = "
-                          "{\"bound\", v_%s__bm%d_deinit, 0, 0};\n", mn, id, mn, id);
+                          "{\"%s\", v_%s__bm%d_deinit, 0, 0};\n", mn, id,
+                      c_escape(tn, strlen(tn)), mn, id);
 
             sb_printf(ax, "static %s v_%s__bm%d(VtObj* _e", c_type(m->ret), mn, id);
             for (int i = 0; i < m->nparams; i++)
@@ -1691,8 +1696,14 @@ static void emit_arrow_defs(Em *em, Expr *e) {
             if (type_is_ref(fd->captures[i].type))
                 sb_printf(ax, "    vt_release(e->c_%s);\n", fd->captures[i].name);
         sb_puts(ax, "}\n");
-        sb_printf(ax, "static const VtType v_%s__env%d_type = {\"env\", v_%s__env%d_deinit, 0, 0};\n",
-                  mn, id, mn, id);
+        /* named after the arrow's source line, so an object count (and a
+           leak report) says which closure's captures are still alive */
+        const char *base = e->loc.file ? e->loc.file : "?";
+        for (const char *q = base; *q; q++)
+            if (*q == '/' || *q == '\\') base = q + 1;
+        const char *tn = arena_printf(&g_arena, "env %s:%d", base, e->loc.line);
+        sb_printf(ax, "static const VtType v_%s__env%d_type = {\"%s\", v_%s__env%d_deinit, 0, 0};\n",
+                  mn, id, c_escape(tn, strlen(tn)), mn, id);
     }
 
     /* arrow function */
@@ -3090,7 +3101,7 @@ void emit_module(Module *m, bool is_entry, bool checks, EntryMode mode, SBuf *h,
             break;
         case ENTRY_EXE:
             sb_printf(c, "int main(int argc, char **argv) {\n    vt_set_args(argc, argv);\n"
-                         "    v_%s_main();\n    return 0;\n}\n", m->name);
+                         "    v_%s_main();\n    vt_objstats_exit();\n    return 0;\n}\n", m->name);
             break;
         }
     }

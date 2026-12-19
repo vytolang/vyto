@@ -68,10 +68,14 @@ the cause is. Check new code against this list.
 3. **Closures don't nest.** Writing a closure inside a closure is a compile
    error. Build it outside, or use a named function or a bound method
    (`obj.method`).
-4. **Reference cycles leak.** Nothing detects them. Every back-reference (child
-   to parent, part to owner, observer to subject) must be `weak`. A closure or
-   bound method stored on an object it captures is also a cycle: null it in
-   teardown. Reading a `weak` field gives an optional; see syntax.md.
+4. **Reference cycles leak.** Nothing frees them, and nothing fails. Every
+   back-reference (child to parent, part to owner, observer to subject) must be
+   `weak`. A closure or bound method stored on an object it captures is also a
+   cycle: null it in teardown. Reading a `weak` field gives an optional; see
+   syntax.md. To find one, run a debug build with `VYTO_OBJSTATS=exit` (lists
+   what is still alive when main returns), or compare `obj_live("Type")` from
+   `vyto/dev/objstats` before and after. That counting is for testing only:
+   ship a plain `--release` build, never one built with `--objstats`.
 5. **`readfile`, `readlines` and `listdir` panic** on a path they cannot
    read (missing, a directory, no permission). For a path from outside use
    `file_read`, `file_lines` and `dir_list`: they return `null` instead,

@@ -102,5 +102,6 @@ args is_release byte_comp cthunk`.
 | Need | Import | Notes |
 |---|---|---|
 | Unit tests on values | `vyto/dev/test` | see `tests/unit/` for the shape |
+| Objects alive per type (leaks, cycles) | `vyto/dev/objstats` | `obj_live("Node")`, `obj_stats_print()`; or `VYTO_OBJSTATS=exit` / `kill -USR1` with no code |
 | UI render snapshots | `vyto/gfx/snapshot` | needs blend2d |
 | Golden tests | (convention) | `examples/NN_name.vt` + `.expected` stdout diff. Never print a raw float or a time |

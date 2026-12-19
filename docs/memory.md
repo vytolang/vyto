@@ -37,12 +37,14 @@ retain/release lifetimes, and scattered cache lines on every traversal —
 that's real cost the profiler will show you, even though no single
 allocation is slow. §5 below is what to do instead.
 
-## 3. Reference cycles leak — nothing detects it
+## 3. Reference cycles leak — count objects to find them
 
 The one real gotcha in the model: a strong cycle (A holds B, B holds A —
 directly or through a chain) never reaches refcount zero, so it never frees.
-There is no cycle collector and no leak detector built in; it fails silently
-by simply not showing up as a bug until you're watching RSS climb.
+There is no cycle collector, and a cycle does not fail anything: it shows up
+as RSS that climbs. What the runtime does keep is a count of the objects of
+each type that are alive (see "Seeing a leak" below), and a cycle is a count
+that never comes back down.
 
 Two shapes cause this in practice:
 
@@ -60,6 +62,67 @@ class Widget {
 `obj` as its receiver; assigning it onto a field `obj` itself owns —
 `this.btn.onPress = this.handle` — creates the same cycle through a closure
 instead of a class field.
+
+### Seeing a leak: object counts
+
+A debug build (`vytoc run`, `vytoc build` without `--release`) counts every
+object made and freed, per type. A release build counts only when built with
+`--objstats`; without it the counting is compiled out and costs nothing. With
+it, each allocation and free costs a few nanoseconds: a loop that does nothing
+but allocate ran about 25% slower, and a program doing real work between
+allocations slows by less.
+
+**Object counts are a testing tool, in debug and release alike. Never ship
+them.** A binary that goes to users is a plain `--release` build, without
+`--objstats`: the counting slows every allocation and free, and it adds a
+SIGUSR1 handler and an environment variable to a program that needs neither.
+Use `--release --objstats` to look for a leak under release optimisation, or
+in a test, and rebuild without it before the binary leaves your machine.
+
+Four ways to read the counts, none of which change what the program prints:
+
+```sh
+VYTO_OBJSTATS=exit ./app      # when main returns: what is still alive
+VYTO_OBJSTATS=5 ./app         # every 5 seconds (when anything changed)
+VYTO_OBJSTATS=exit,5 ./app    # both
+kill -USR1 <pid>              # now, from outside (Linux, macOS)
+```
+
+All of them write to stderr. The exit report after a cycle:
+
+```
+vyto: objects still alive when main returned (a reference cycle, or something never released):
+  type                                      live     created       freed
+  Owner                                        3           3           0
+  Part                                         3           3           0
+  total                                        6          48          42
+```
+
+From inside the program, `vyto/dev/objstats` gives the same numbers, which is
+how a test pins a leak down:
+
+```js
+import { obj_live } from "vyto/dev/objstats";
+
+let before = obj_live("Node");
+build_and_drop_a_tree();
+if (obj_live("Node") != before) { panic("Node leaked"); }
+```
+
+`obj_live(name)` counts by name: a class name, or `string`, `array`, `map`,
+`closure`. What a closure captured is its own row, named after the line that
+wrote the closure (`env app.vt:42`), and a bound method is `bound
+Class.method`, so a report says which closure is keeping things alive;
+`obj_live("env")` and `obj_live("bound")` add all of them up. Two classes with
+one name in different modules add together. String
+constants and function values last the program by design, so they are never
+counted as alive (the table lists them apart). Objects in an `arena { }` are
+not counted at all: the arena frees them together.
+
+Read the counts as a difference, before and after, never as a total: a
+template's earlier holes are strings alive while the later ones run, and
+anything still referenced from `main` is alive until `main` returns.
+`examples/128_objstats.vt` shows a cycle counted and its `weak` twin freed.
 
 ### `weak` breaks it
 
@@ -281,6 +344,9 @@ many small ranges of a big buffer.
 - **Every back-reference is `weak`.** Child → parent, part → owner,
   observer → subject. If you're not sure which direction "owns," the one
   that outlives the other on teardown is the strong one.
+- **Check it with a count, not by eye.** `VYTO_OBJSTATS=exit` on a debug
+  build lists what a run left alive; `obj_live("Type")` before and after
+  turns a suspected leak into a test.
 - **A closure or bound method stored back onto the object it closed over is
   a cycle.** Treat it exactly like a class field back-reference.
 - **Reach for `arena { }` only when you measured a refcounting bottleneck

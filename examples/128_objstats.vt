@@ -1,0 +1,65 @@
+// Counting live objects to find a leak. A debug build counts every object
+// made and freed, per type; vyto/dev/objstats reads the counts. A parent and
+// child that hold each other strongly are a reference cycle: refcounting can
+// never free them, and the count shows it. Make the back-reference weak and
+// the count comes back down.
+import { obj_live, obj_live_total, obj_stats_enabled } from "vyto/dev/objstats";
+
+class Owner {
+    name: string;
+    part: Part?;
+    fn init(name: string) { this.name = name; }
+}
+
+class Part {
+    owner: Owner?;          // strong: points back up, so Owner <-> Part is a cycle
+}
+
+class Folder {
+    name: string;
+    file: Doc?;
+    fn init(name: string) { this.name = name; }
+}
+
+class Doc {
+    folder: weak Folder;    // weak: the back-reference does not keep Folder alive
+}
+
+fn make_cycle() {
+    let o = new Owner("a");
+    let p = new Part();
+    p.owner = o;
+    o.part = p;
+}                           // both locals drop here, but each still holds the other
+
+fn make_weak() {
+    let f = new Folder("b");
+    let d = new Doc();
+    d.folder = f;
+    f.file = d;
+}                           // Folder goes, then Doc goes with it
+
+fn ten_strings(): int {
+    let names: string[] = [];
+    for (let i in 0..10) { names.push(`item {i}`); }
+    return names.len;
+}
+
+fn main() {
+    print(`counting: {obj_stats_enabled()}`);
+
+    for (let i in 0..3) { make_cycle(); }
+    print(`after 3 cycles: Owner {obj_live("Owner")}, Part {obj_live("Part")}`);
+
+    for (let i in 0..3) { make_weak(); }
+    print(`after 3 weak pairs: Folder {obj_live("Folder")}, Doc {obj_live("Doc")}`);
+
+    // Strings and arrays come and go; compare before and after, not a total.
+    let before = obj_live("string");
+    let n = ten_strings();
+    let left = obj_live("string") - before;   // read before building the message:
+    print(`{n} strings made and dropped, still alive: {left}`);   // it is a string too
+
+    print(`never made: {obj_live("NoSuchType")}`);
+    print(`some alive: {obj_live_total() >= 6}`);
+}

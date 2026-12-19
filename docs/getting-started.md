@@ -74,6 +74,13 @@ Run it:
 The generated C is human-readable — look inside the `.vyto-cache/` directory
 created next to your source.
 
+A build without `--release` also counts the objects of each type that are
+alive, so a leak can be seen: `VYTO_OBJSTATS=exit ./hello` lists what is
+still alive when `main` returns, and `kill -USR1 <pid>` prints the table from a
+running program. A release build counts only with `--objstats`. This is for
+testing only: ship a plain `--release` build, since the counting slows every
+allocation. See [memory.md](memory.md) §3.
+
 ### The two caches
 
 Builds use two caches, and knowing which is which saves confusion:

@@ -112,7 +112,15 @@ a non-canonical root silently falls through to bare-stem naming.
 
 Reference counting, no GC, no tracing. Frees are deterministic — which is what
 makes the low-latency and low-memory goals reachable — but **a strong reference
-cycle leaks**. Nothing detects it.
+cycle leaks**. Nothing frees it and nothing fails.
+
+**Seeing one:** debug builds (and `--release --objstats`) count objects per
+type (`runtime/vyto_rt_objstats.c`). `VYTO_OBJSTATS=exit` lists what is still
+alive after `main` returns, `kill -USR1 <pid>` prints the table, and
+`vyto/dev/objstats` `obj_live("T")` lets a test assert a count; the `objstats`
+check in `tests/run_tests.sh` pins all three build modes. **Testing only:** the
+counting slows every allocation, so nothing that ships — apps, installers, the
+release targets in tests — may be built with `--objstats`.
 
 Break cycles with `weak`, a real keyword (`src/lex.c:9`). It compiles to
 `vt_weak_set` on assignment and `vt_weak_drop` in the destructor

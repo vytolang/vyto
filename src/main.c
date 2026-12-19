@@ -1427,6 +1427,10 @@ static void usage(void) {
             "                   %%LOCALAPPDATA%%\\Programs, without admin rights (no services)\n"
             "    --no-float    stub float-to-string (no soft-float formatter pulled in)\n"
             "    --no-fs        drop the filesystem layer (File ops become no-ops/panics)\n"
+            "    --objstats     with --release: keep the per-type object counts a debug\n"
+            "                   build always has (vyto/dev/objstats, kill -USR1 <pid>,\n"
+            "                   $VYTO_OBJSTATS=exit or =<seconds>). For testing only:\n"
+            "                   it slows every allocation, so never ship a build with it\n"
             "  vytoc run   <file.vt> [--release] [--verbose] [--clean]\n"
             "              [--modpath <dir>] [-- args...]\n"
             "  vytoc audit <file.exe|file.dll>...\n"
@@ -1483,6 +1487,7 @@ int main(int argc, char **argv) {
     const char *input = argv[2];
     bool release = false, verbose = false, bundle = false, with_assets = false;
     bool freestanding = false, shared = false, no_float = false, no_fs = false, clean = false;
+    bool objstats = false;
     bool force_gui = false, force_console = false, audit = false;
     bool installer = false, per_user = false, win_elevate = false;
     const char *win_rcdata = NULL;
@@ -1501,6 +1506,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--shared") == 0) shared = true;
         else if (strcmp(argv[i], "--no-float") == 0) no_float = true;
         else if (strcmp(argv[i], "--no-fs") == 0) no_fs = true;
+        else if (strcmp(argv[i], "--objstats") == 0) objstats = true;
         else if (strcmp(argv[i], "--clean") == 0) clean = true;
         else if (strcmp(argv[i], "--gui") == 0) force_gui = true;
         else if (strcmp(argv[i], "--console") == 0) force_console = true;
@@ -1661,6 +1667,10 @@ int main(int argc, char **argv) {
     /* is_release() (runtime/vyto_rt.h): true in every object of a --release
        build. Also keys the object caches, like the flags above. */
     if (release) fsflags = arena_printf(&g_arena, "%s -DVT_BUILD_RELEASE", fsflags);
+    /* Object counts per type (runtime/vyto_rt_objstats.c): always in a debug
+       build, in a release build only when asked. Keys the object caches like
+       the flags above; the runtime ignores it on a freestanding target. */
+    if (!release || objstats) fsflags = arena_printf(&g_arena, "%s -DVT_OBJSTATS", fsflags);
     /* The Windows 7 floor, stated once for every compile instead of per shim.
        The mingw headers otherwise default to an older target, and a shim that
        raised it on its own could call a Win8+ API that refuses to load on
@@ -1711,10 +1721,11 @@ int main(int argc, char **argv) {
        too: these objects are rebuilt on a source change, not a flag change, so
        a cache from before that flag would otherwise keep linking the old fat
        objects (see -fno-asynchronous-unwind-tables above). */
-    const char *prof = arena_printf(&g_arena, "%s%s%s%s%s", freestanding ? "_fs" : "",
+    const char *prof = arena_printf(&g_arena, "%s%s%s%s%s%s", freestanding ? "_fs" : "",
                                     shared ? "_pic" : "", no_float ? "_nf" : "",
                                     no_fs ? "_nofs" : "",
-                                    (win_target && release && strcmp(cc, "tcc") != 0) ? "_nuw" : "");
+                                    (win_target && release && strcmp(cc, "tcc") != 0) ? "_nuw" : "",
+                                    (release && objstats) ? "_os" : "");
     const char *osuf = arena_printf(&g_arena, "%s%s", release ? "_rel" : (san[0] ? "_dbg" : ""),
                                     prof);
 
@@ -1739,7 +1750,8 @@ int main(int argc, char **argv) {
         rt_o = arena_printf(&g_arena, "%s/vyto_rt_%s%s%s.o", cache, sanitize(cc),
                             release ? "_rel" : "", prof);
         static const char *rt_amalg[] = {"vyto_rt_num.c", "vyto_rt_str.c",
-                                         "vyto_rt_arr.c", "vyto_rt_map.c", "vyto_vfs.c"};
+                                         "vyto_rt_arr.c", "vyto_rt_map.c", "vyto_vfs.c",
+                                         "vyto_rt_objstats.c"};
         long rt_newest = file_mtime(rt_c);
         long rt_h_mt = file_mtime(arena_printf(&g_arena, "%s/vyto_rt.h", rtdir));
         if (rt_h_mt > rt_newest) rt_newest = rt_h_mt;
