@@ -32,22 +32,24 @@ fn main() {
 }
 ```
 
-## Files: guarded reads, safe listing, atomic-ish save
+## Files: checked reads, safe listing, atomic-ish save
 
 ```vyto
-import { file_exists, dir_readable, file_mkdirs, file_rename, path_join } from "vyto/io/file";
+import { file_mkdirs, file_rename, path_join } from "vyto/io/file";
 import { getenvOr } from "vyto/os";
 
-// Every outside path goes through one guard before a builtin can panic on it.
+// A path from outside goes to the checked readers: null instead of a panic
+// (missing, a directory, no permission), and the checker makes you test it.
 fn readTextOr(path: string, fallback: string): string {
-    if (!file_exists(path) || isdir(path)) { return fallback; }
-    return readfile(path);
+    let t = file_read(path);
+    if (t == null) { return fallback; }
+    return t;
 }
 
 fn listOrEmpty(dir: string): string[] {
-    if (!isdir(dir) || !dir_readable(dir)) { return []; }   // isdir alone passes on /root
-    let names = listdir(dir);                                // sorted, and includes ".."
-    return names.filter((n) => n != "..");
+    let names = dir_list(dir);              // sorted, without "." and ".."
+    if (names == null) { return []; }
+    return names;
 }
 
 // Write a temp file, then rename it over the target, so a crash never leaves

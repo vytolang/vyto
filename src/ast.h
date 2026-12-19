@@ -158,7 +158,7 @@ typedef enum BuiltinKind {
     B_SLICE,        /* string.slice(lo, hi) */
     B_CTHUNK,       /* cthunk(closure): C callback ptr, userdata first */
     B_CTHUNK_LAST,  /* cthunk_last(closure): userdata last */
-    B_READFILE,     /* readfile(path): string */
+    B_READFILE, B_FILE_READ, B_FILE_LINES, B_DIR_LIST,     /* readfile(path): string */
     B_READLINES,    /* readlines(path): string[] */
     B_LISTDIR,      /* listdir(path): string[] */
     B_ISDIR,        /* isdir(path): bool */
@@ -246,6 +246,7 @@ struct Stmt {
     int narms;
     bool switch_total;         /* checker: enum switch covering every variant */
     int region;                /* ST_ARENA: region id assigned by checker (names _rgn<id>) */
+    bool discard;              /* ST_EXPR made from `let _ = e`: the value is dropped on purpose */
 };
 
 /* ---------------- declarations ---------------- */

@@ -1020,7 +1020,10 @@ static size_t fwrite_big(const void *p, size_t n, FILE *f) {
     return put;
 }
 
-VtString *vt_file_read(VtString *path, const char *file, int line) {
+/* readfile, and file_read when `soft`: then a path that cannot be opened or
+   read gives NULL instead of a panic. Running out of memory panics either
+   way; it is not something the caller can do anything about. */
+static VtString *file_read_impl(VtString *path, const char *file, int line, bool soft) {
     /* Embedded asset (--with-assets) shadows disk: readfile/readlines and any
        config/JSON built on them resolve from the binary when a key matches. */
     const unsigned char *ad; long alen;
@@ -1029,7 +1032,23 @@ VtString *vt_file_read(VtString *path, const char *file, int line) {
         memcpy(s->data, ad, (size_t)alen);
         return s;
     }
-    FILE *f = file_open(path, "rb", file, line);
+    FILE *f = soft ? vt_fopen(vt_str_cstr(path), "rb") : file_open(path, "rb", file, line);
+    if (!f) return NULL;
+#ifndef _WIN32
+    /* A directory opens fine on POSIX, and seeking to its end reports a
+       size such as INT64_MAX (ext4's hash offsets), which the fast path then
+       tried to allocate: "out of memory". Windows' fopen refuses one. */
+    {
+        struct stat st;
+        if (fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) {
+            fclose(f);
+            if (soft) return NULL;
+            char buf[512];
+            vt_snprintf(buf, sizeof buf, "cannot read a directory as a file: %s", vt_str_cstr(path));
+            vt_panic_c(file, line, buf);
+        }
+    }
+#endif
     /* Fast path: a regular file whose size is known is read ONCE, straight into
        the result string. The growing-buffer path below copies every byte
        twice (realloc doubling, then into the string) and peaks at ~2x the
@@ -1048,7 +1067,11 @@ VtString *vt_file_read(VtString *path, const char *file, int line) {
         size_t got = fread_big(s->data, (size_t)hint, f);
         int extra = (got == (size_t)hint) ? fgetc(f) : EOF;
         if (extra == EOF) {
-            if (ferror(f)) { vt_release(s); fclose(f); vt_panic_c(file, line, "error reading file"); }
+            if (ferror(f)) {
+                vt_release(s); fclose(f);
+                if (soft) return NULL;
+                vt_panic_c(file, line, "error reading file");
+            }
             fclose(f);
             s->len = (int64_t)got; /* shrank under us: keep what was there */
             s->data[got] = 0;
@@ -1077,13 +1100,23 @@ VtString *vt_file_read(VtString *path, const char *file, int line) {
         len += got;
         if (got == 0) break; /* EOF or error */
     }
-    if (ferror(f)) { vt_host_free(buf); fclose(f); vt_panic_c(file, line, "error reading file"); }
+    if (ferror(f)) {
+        vt_host_free(buf); fclose(f);
+        if (soft) return NULL;
+        vt_panic_c(file, line, "error reading file");
+    }
     fclose(f);
     VtString *s = str_alloc((int64_t)len);
     memcpy(s->data, buf, len);
     vt_host_free(buf);
     return s;
 }
+
+VtString *vt_file_read(VtString *path, const char *file, int line) {
+    return file_read_impl(path, file, line, false);
+}
+
+VtString *vt_file_read_soft(VtString *path) { return file_read_impl(path, "", 0, true); }
 
 bool vt_file_write(VtString *path, VtString *data, bool append) {
     FILE *f = vt_fopen(vt_str_cstr(path), append ? "ab" : "wb");
@@ -1093,8 +1126,9 @@ bool vt_file_write(VtString *path, VtString *data, bool append) {
     return (fclose(f) == 0) && ok;
 }
 
-VtArray *vt_file_lines(VtString *path, const char *file, int line) {
-    VtString *whole = vt_file_read(path, file, line);
+static VtArray *file_lines_impl(VtString *path, const char *file, int line, bool soft) {
+    VtString *whole = file_read_impl(path, file, line, soft);
+    if (!whole) return NULL;
     VtArray *a = vt_arr_new(sizeof(VtString *), true);
     const char *p = whole->data, *end = whole->data + whole->len;
     while (p < end) {
@@ -1111,6 +1145,12 @@ VtArray *vt_file_lines(VtString *path, const char *file, int line) {
     vt_release(whole);
     return a;
 }
+
+VtArray *vt_file_lines(VtString *path, const char *file, int line) {
+    return file_lines_impl(path, file, line, false);
+}
+
+VtArray *vt_file_lines_soft(VtString *path) { return file_lines_impl(path, "", 0, true); }
 
 static int cstr_cmp(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
@@ -1130,8 +1170,10 @@ static char **dir_names_push(char **names, int *n, int *cap, const char *name) {
     return names;
 }
 
-/* directory entry names (excluding ".", including ".."), sorted ascending */
-VtArray *vt_dir_list(VtString *path, const char *file, int line) {
+/* Directory entry names, sorted ascending. listdir excludes "." and keeps
+   "..", as it always has; dir_list (`soft`) excludes both and gives NULL for
+   a directory it cannot open instead of panicking. */
+static VtArray *dir_list_impl(VtString *path, const char *file, int line, bool soft) {
     const char *dir = vt_str_cstr(path);
     int n = 0, cap = 256;
     char **names = vt_host_alloc((size_t)cap * sizeof *names);
@@ -1151,12 +1193,15 @@ VtArray *vt_dir_list(VtString *path, const char *file, int line) {
     HANDLE h = FindFirstFileW(wp.p, &fd);
     vt_wbuf_free(&wp);
     if (h == INVALID_HANDLE_VALUE) {
+        if (soft) { vt_host_free(names); return NULL; }
         char buf[512];
         vt_snprintf(buf, sizeof buf, "cannot open directory: %s", dir);
         vt_panic_c(file, line, buf);
     }
     do {
         if (fd.cFileName[0] == L'.' && fd.cFileName[1] == 0) continue;
+        if (soft && fd.cFileName[0] == L'.' && fd.cFileName[1] == L'.' && fd.cFileName[2] == 0)
+            continue;
         char *u = vt_utf8_from_w(fd.cFileName);
         if (!u) vt_oom();
         names = dir_names_push(names, &n, &cap, u);
@@ -1166,6 +1211,7 @@ VtArray *vt_dir_list(VtString *path, const char *file, int line) {
 #else
     DIR *d = opendir(dir);
     if (!d) {
+        if (soft) { vt_host_free(names); return NULL; }
         char buf[512];
         vt_snprintf(buf, sizeof buf, "cannot open directory: %s", dir);
         vt_panic_c(file, line, buf);
@@ -1173,6 +1219,7 @@ VtArray *vt_dir_list(VtString *path, const char *file, int line) {
     struct dirent *de;
     while ((de = readdir(d))) {
         if (strcmp(de->d_name, ".") == 0) continue;
+        if (soft && strcmp(de->d_name, "..") == 0) continue;
         names = dir_names_push(names, &n, &cap, de->d_name);
     }
     closedir(d);
@@ -1188,6 +1235,12 @@ VtArray *vt_dir_list(VtString *path, const char *file, int line) {
     vt_host_free(names);
     return a;
 }
+
+VtArray *vt_dir_list(VtString *path, const char *file, int line) {
+    return dir_list_impl(path, file, line, false);
+}
+
+VtArray *vt_dir_list_soft(VtString *path) { return dir_list_impl(path, "", 0, true); }
 
 bool vt_is_dir(VtString *path) {
     const char *p = vt_str_cstr(path);
@@ -1226,6 +1279,9 @@ VtArray *vt_dir_list(VtString *path, const char *file, int line) {
     return NULL;
 }
 bool vt_is_dir(VtString *path) { (void)path; return false; }
+VtString *vt_file_read_soft(VtString *path) { (void)path; return NULL; }
+VtArray *vt_file_lines_soft(VtString *path) { (void)path; return NULL; }
+VtArray *vt_dir_list_soft(VtString *path) { (void)path; return NULL; }
 
 #endif /* VT_NO_FS */
 

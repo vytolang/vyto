@@ -886,6 +886,15 @@ static char *emit_call(Em *em, Expr *e, bool *fresh) {
             *fresh = true;
             return arena_printf(&g_arena, "vt_file_lines(%s, \"%s\", %d)", ex_b(em, a[0]),
                                 c_escape(e->loc.file, strlen(e->loc.file)), e->loc.line);
+        case B_FILE_READ:
+            *fresh = true;
+            return arena_printf(&g_arena, "vt_file_read_soft(%s)", ex_b(em, a[0]));
+        case B_FILE_LINES:
+            *fresh = true;
+            return arena_printf(&g_arena, "vt_file_lines_soft(%s)", ex_b(em, a[0]));
+        case B_DIR_LIST:
+            *fresh = true;
+            return arena_printf(&g_arena, "vt_dir_list_soft(%s)", ex_b(em, a[0]));
         case B_LISTDIR:
             *fresh = true;
             return arena_printf(&g_arena, "vt_dir_list(%s, \"%s\", %d)", ex_b(em, a[0]),

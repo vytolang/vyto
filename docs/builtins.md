@@ -62,14 +62,40 @@ str(true)       // "true"
 | `readfile(path: string): string` | **panics** |
 | `readlines(path: string): string[]` | **panics** |
 | `listdir(path: string): string[]` | **panics** |
+| `file_read(path: string): string?` | `null` |
+| `file_lines(path: string): string[]?` | `null` |
+| `dir_list(path: string): string[]?` | `null` |
 | `isdir(path: string): bool` | `false` |
-| `writefile(path: string, data: string): bool` | `false` |
-| `appendfile(path: string, data: string): bool` | `false` |
+| `writefile(path: string, data: string): bool` | `false`, **and the result must be used** |
+| `appendfile(path: string, data: string): bool` | `false`, **and the result must be used** |
 
-> **Reads panic, writes return `false`.** That asymmetry is deliberate but it is
-> easy to be caught by: `writefile("/nope/x", d)` gives you `false` to handle,
-> while `readfile("/nope/x")` ends the process. Guard a read with `isdir` or
-> `file_exists` (`vyto/io/file`) when the path comes from outside the program.
+Each read comes in two forms. **`readfile`, `readlines` and `listdir` panic**
+on a path they cannot read (missing, a directory, no permission): use them for
+files the program ships or has just written, where failure is a bug.
+**`file_read`, `file_lines` and `dir_list` return `null` instead**, and the
+result is an optional, so the checker refuses to use it before a null test:
+
+```js
+let text = file_read(path);
+if (text == null) { print("no config at " + path); return; }
+print(text.len);                         // narrowed: text is a string here
+```
+
+They read exactly as their panicking twins do (embedded `--with-assets` files
+included), except that **`dir_list` leaves out `..` as well as `.`**, where
+`listdir` keeps `..`.
+
+**A write's result must be looked at.** `writefile(p, d);` as a statement is a
+compile error, because a failed write that nobody checks loses data silently.
+Test it, or drop it on purpose with `let _ =`:
+
+```js
+if (!writefile(path, data)) { print("could not save " + path); return; }
+let _ = writefile(cache_path, body);     // a cache: losing it costs nothing
+```
+
+`let _ = expr;` evaluates the expression and binds nothing. It may repeat, and
+`_` can never be read.
 
 `readlines` drops the trailing empty line, so a file ending in `\n` yields no
 final `""` entry.
@@ -381,6 +407,8 @@ str(x: int|float|bool|cstring): string
 bytes(n: int): byte[]               strbytes(b: byte[], n: int): string
 readfile(path: string): string      readlines(path: string): string[]
 listdir(path: string): string[]     isdir(path: string): bool
+file_read(path: string): string?    file_lines(path: string): string[]?
+dir_list(path: string): string[]?
 writefile(path: string, data: string): bool
 appendfile(path: string, data: string): bool
 args(): string[]                    is_release(): bool
@@ -452,8 +480,8 @@ Worth memorising, because the split is not obvious from the names:
 
 | Panics | Returns a sentinel |
 |---|---|
-| `readfile`, `readlines`, `listdir` | `isdir` → `false` |
-| `s.to_int()`, `s.to_float()` | `writefile`, `appendfile` → `false` |
+| `readfile`, `readlines`, `listdir` | `isdir` → `false`; `file_read`, `file_lines`, `dir_list` → `null` |
+| `s.to_int()`, `s.to_float()` | `writefile`, `appendfile` → `false`; `s.to_int_or(d)`, `s.to_float_or(d)` → `d` |
 | `s.char_at(i)`, `s.slice(lo, hi)` out of range | `index_of`, `last_index_of`, `find_index` → `-1` |
 | `a.first()`, `a.last()`, `a.nth(i)` out of range | `m.get_or(k, d)` → the default |
 | `m.get(k)` on a missing key | `m.remove(k)` on a missing key → no-op |

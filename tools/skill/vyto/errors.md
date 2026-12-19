@@ -54,10 +54,10 @@ debug builds, null dereferences, bounds checks and integer overflow panic. In
 
 | Panic | Usual cause |
 |---|---|
-| `cannot open file` / `error reading file` | `readfile`/`readlines` on a missing path or a directory, so guard it (SKILL.md trap 8) |
-| `cannot open directory` | `listdir` on a missing **or unreadable** directory, so check `dir_readable` |
+| `cannot open file` / `error reading file` / `cannot read a directory as a file` | `readfile`/`readlines` on a missing path, a directory or an unreadable file, so use `file_read`/`file_lines` and test for `null` (SKILL.md trap 5) |
+| `cannot open directory` | `listdir` on a missing **or unreadable** directory, so use `dir_list` and test for `null` |
 | index out of bounds | `xs[i]`, `first()`/`last()` on an empty array, `char_at`, `slice` |
 | missing key | `m.get(k)`, so use `has` or `get_or` |
-| `to_int` / `to_float` | input that isn't a number, so use `parse_int` from `vyto/util/parse` |
+| `to_int` / `to_float` | input that isn't a number, so use `s.to_int_or(d)`, or check `s.is_int()` first |
 | a failed downcast | `x as Sub` when `x` isn't a `Sub` |
 | `Enum.parse` | an unknown name, so test `Enum.has(name)` first |

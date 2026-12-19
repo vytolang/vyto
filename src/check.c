@@ -1641,6 +1641,26 @@ static Type *check_call(Ctx *c, Expr *e, Type *expected) {
             t->elem = ty_string();
             return e->type = t;
         }
+        /* The checked readers: null where readfile/readlines/listdir panic
+           (a missing path, a directory, no permission). The result is
+           optional, so the checker makes the caller test it before use. */
+        if (n == intern("file_read") || n == intern("file_lines") || n == intern("dir_list")) {
+            if (e->nargs != 1) fatal_at(e->loc, "%s takes 1 argument", n);
+            check_expr(c, e->args[0], ty_string());
+            want(c, e->args[0], ty_string(), "path");
+            e->ref = REF_BUILTIN;
+            Type *t;
+            if (n == intern("file_read")) {
+                e->builtin = B_FILE_READ;
+                t = mk_type(TY_STRING);
+            } else {
+                e->builtin = n == intern("file_lines") ? B_FILE_LINES : B_DIR_LIST;
+                t = mk_type(TY_ARRAY);
+                t->elem = ty_string();
+            }
+            t->nullable = true;
+            return e->type = t;
+        }
         if (n == intern("listdir")) {
             if (e->nargs != 1) fatal_at(e->loc, "listdir takes 1 argument");
             check_expr(c, e->args[0], ty_string());
@@ -2560,6 +2580,8 @@ static Type *check_expr(Ctx *c, Expr *e, Type *expected) {
         Local *l = lookup_value(c, e, e->name);
         if (l) return e->type = l->type;
         Decl *d = mod_lookup(c->mod, e->name);
+        if (!d && e->name == intern("_"))
+            fatal_at(e->loc, "'_' only discards a value (`let _ = f();`): it cannot be read");
         if (!d) fatal_at(e->loc, "unknown name '%s'", e->name);
         if (d->kind == D_CONST) {
             e->ref = REF_CONST;
@@ -3189,6 +3211,19 @@ static void check_stmt(Ctx *c, Stmt *s) {
     switch (s->kind) {
     case ST_LET: {
         if (s->decl_type) resolve_type(s->decl_type, c->mod);
+        if (s->name == intern("_")) {
+            /* `let _ = e;` evaluates e and drops the value on purpose: it binds
+               nothing, may repeat, and is the way to say a result such as
+               writefile's is not wanted (see must_use below). */
+            Type *dt = check_expr(c, s->init, s->decl_type);
+            if (s->decl_type) want(c, s->init, s->decl_type, "let");
+            if (dt->kind == TY_VOID) fatal_at(s->loc, "'let _' discards a value, and this has none: "
+                                                      "write the call as a statement");
+            s->kind = ST_EXPR;
+            s->expr = s->init;
+            s->discard = true;
+            return;
+        }
         Type *t = check_expr(c, s->init, s->decl_type);
         if (s->decl_type) {
             want(c, s->init, s->decl_type, "let");
@@ -3212,6 +3247,15 @@ static void check_stmt(Ctx *c, Stmt *s) {
     }
     case ST_EXPR:
         check_expr(c, s->expr, NULL);
+        /* A write that failed and was never looked at loses data silently, so
+           its result has to be used or dropped on purpose. */
+        if (!s->discard && s->expr->kind == EX_CALL && s->expr->ref == REF_BUILTIN &&
+            (s->expr->builtin == B_WRITEFILE || s->expr->builtin == B_APPENDFILE)) {
+            const char *n = s->expr->builtin == B_WRITEFILE ? "writefile" : "appendfile";
+            fatal_at(s->loc, "%s's result says whether the write happened: test it "
+                             "(`if (!%s(path, data)) { ... }`), or drop it on purpose "
+                             "with `let _ = %s(...);`", n, n, n);
+        }
         return;
     case ST_IF: {
         check_expr(c, s->expr, NULL);

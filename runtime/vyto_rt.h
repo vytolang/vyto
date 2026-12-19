@@ -236,6 +236,12 @@ bool vt_file_write(VtString *path, VtString *data, bool append);
 struct VtArray *vt_file_lines(VtString *path, const char *file, int line); /* string[] */
 struct VtArray *vt_dir_list(VtString *path, const char *file, int line);   /* string[], sorted */
 bool vt_is_dir(VtString *path);
+/* file_read / file_lines / dir_list: NULL instead of a panic when the path
+   cannot be read (missing, a directory, no permission). dir_list leaves out
+   ".." as well as ".". */
+VtString *vt_file_read_soft(VtString *path);
+struct VtArray *vt_file_lines_soft(VtString *path);
+struct VtArray *vt_dir_list_soft(VtString *path);
 
 /* ---- dynamic arrays ---- */
 

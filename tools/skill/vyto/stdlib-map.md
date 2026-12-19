@@ -6,7 +6,8 @@ resolves to the file of the same name inside it. To see a module's API, run
 packages have a README.md beside them.
 
 **Builtins need no import:** `print panic str bytes strbytes readfile
-readlines listdir isdir writefile appendfile args is_release byte_comp cthunk`.
+readlines listdir file_read file_lines dir_list isdir writefile appendfile
+args is_release byte_comp cthunk`.
 
 ## Text and formats
 
@@ -33,8 +34,8 @@ readlines listdir isdir writefile appendfile args is_release byte_comp cthunk`.
 
 | Need | Import | Notes |
 |---|---|---|
-| Whole-file read/write | builtins | `readfile` **panics** on a bad path; `writefile` returns `false` |
-| Handles, buffered I/O, paths | `vyto/io/file` | `file_exists`, `dir_readable`, `file_mkdirs`, `path_join`, `bufReader`, `bufWriter`, `file_open` |
+| Whole-file read/write | builtins | `readfile` **panics** on a bad path, `file_read` returns `null`; `writefile`'s `bool` must be used |
+| Handles, buffered I/O, paths | `vyto/io/file` | `file_exists`, `file_mkdirs`, `path_join`, `bufReader`, `bufWriter`, `file_open` |
 | Huge files, zero-copy | `vyto/mmap` | `byte[]` views; `vyto/mmap/decode` reads numbers out |
 | App data folders (assets/conf) | `vyto/asset` | also embedded assets via `vytoc --with-assets` |
 | Env, cwd, exit, run a command | `vyto/os` | `getenv`, `getenvOr`, `exit`, `run`, `capture`, `runArgs`, `homeDir`, `platform`, `cpuCount` |
