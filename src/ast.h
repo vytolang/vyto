@@ -416,7 +416,8 @@ struct Decl {
     Module *import_module;  /* resolved */
     const char *link_lib;   /* D_LINK */
     const char *link_cond;  /* D_LINK: OS prefix of the target triple, or NULL */
-    bool wrapper_emitted;   /* D_FN used as closure value: thunk emitted */
+    bool as_value;          /* D_FN used as a closure value somewhere in the program:
+                               its own module emits the thunk and the singleton */
 };
 
 /* ---------------- module ---------------- */

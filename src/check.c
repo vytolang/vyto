@@ -2572,10 +2572,12 @@ static Type *check_expr(Ctx *c, Expr *e, Type *expected) {
                 FnDecl *inst = instantiate_fn(g, bind, ntp, e->loc);
                 e->ref = REF_GLOBAL_FN;
                 e->decl = inst->inst_decl;
+                e->decl->as_value = true;
                 return e->type = fn_type_of(inst);
             }
             e->ref = REF_GLOBAL_FN;
             e->decl = d;
+            d->as_value = true;
             return e->type = fn_type_of(g);
         }
         fatal_at(e->loc, "'%s' cannot be used as a value", e->name);

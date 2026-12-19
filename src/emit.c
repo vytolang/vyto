@@ -1370,26 +1370,11 @@ static char *ex(Em *em, Expr *e, bool *fresh) {
                 return arena_printf(&g_arena, "v_%s_%s()", e->decl->module->name, e->name);
             return arena_printf(&g_arena, "v_%s_%s", e->decl->module->name, e->name);
         case REF_GLOBAL_FN: {
-            /* function used as a closure value: emit a thunk once, and hand
-               out a lazily-built singleton so `f == f` holds (stable identity) */
+            /* function used as a closure value: a lazily-built singleton, so
+               `f == f` holds (stable identity) in every module. The thunk and
+               the singleton live in the function's own module (fn_value_defs),
+               declared in its header, which every user includes. */
             FnDecl *fd = e->decl->fn;
-            if (!e->decl->wrapper_emitted) {
-                e->decl->wrapper_emitted = true;
-                SBuf *ax = em->aux;
-                /* Key the thunk on the mangled cname, not fd->name: every
-                   instantiation of a generic fn shares the source name, so
-                   `ident` at <int> and at <string> would otherwise emit two
-                   colliding definitions of v_MOD__w_ident. */
-                sb_printf(ax, "static %s %s__w(VtObj* _e", c_type(fd->ret), fn_cname(fd));
-                for (int i = 0; i < fd->nparams; i++)
-                    sb_printf(ax, ", %s a%d", c_type(fd->params[i].type), i);
-                sb_puts(ax, ") { (void)_e; ");
-                if (fd->ret->kind != TY_VOID) sb_puts(ax, "return ");
-                sb_printf(ax, "%s(", fn_cname(fd));
-                for (int i = 0; i < fd->nparams; i++) sb_printf(ax, "%sa%d", i ? ", " : "", i);
-                sb_puts(ax, "); }\n");
-                sb_printf(ax, "static VtClosure* %s__c;\n", fn_cname(fd));
-            }
             *fresh = false; /* the cache owns its reference; consumers retain */
             const char *cv = arena_printf(&g_arena, "%s__c", fn_cname(fd));
             return arena_printf(&g_arena, "(%s ? %s : (%s = vt_closure_new((void*)%s__w, 0)))",
@@ -2487,6 +2472,38 @@ static bool fn_is_inlinable(FnDecl *fd) {
     return true;
 }
 
+/* A function some module uses as a closure value (Decl.as_value): the thunk
+   that adapts it to the closure calling convention, and the singleton closure
+   every use hands out. Declared in the header and defined in the .c of the
+   function's own module, so two modules that both pass `f` share one closure
+   instead of each needing its own static copy (which only the first module to
+   use `f` used to get: the second failed to link).
+
+   The singleton has no environment, so it holds no reference and cannot be
+   part of a cycle. Its cache keeps it for the life of the program, as
+   before. Keyed on the mangled cname, not fd->name: every instantiation of
+   a generic fn shares the source name. */
+static void fn_value_sig(SBuf *b, FnDecl *fd) {
+    sb_printf(b, "%s %s__w(VtObj* _e", c_type(fd->ret), fn_cname(fd));
+    for (int i = 0; i < fd->nparams; i++)
+        sb_printf(b, ", %s a%d", c_type(fd->params[i].type), i);
+    sb_puts(b, ")");
+}
+static void fn_value_hdr(SBuf *h, Decl *d, FnDecl *fd) {
+    if (!d || !d->as_value) return;
+    fn_value_sig(h, fd);
+    sb_printf(h, ";\nextern VtClosure* %s__c;\n", fn_cname(fd));
+}
+static void fn_value_defs(SBuf *c, Decl *d, FnDecl *fd) {
+    if (!d || !d->as_value) return;
+    fn_value_sig(c, fd);
+    sb_puts(c, " { (void)_e; ");
+    if (fd->ret->kind != TY_VOID) sb_puts(c, "return ");
+    sb_printf(c, "%s(", fn_cname(fd));
+    for (int i = 0; i < fd->nparams; i++) sb_printf(c, "%sa%d", i ? ", " : "", i);
+    sb_puts(c, "); }\n");
+    sb_printf(c, "VtClosure* %s__c;\n", fn_cname(fd));
+}
 static char *fn_proto(FnDecl *fd, bool with_names) {
     SBuf sb;
     sb_init(&sb);
@@ -2895,10 +2912,13 @@ void emit_module(Module *m, bool is_entry, bool checks, EntryMode mode, SBuf *h,
             break;
         case D_FN:
             if (d->fn->ntyparams > 0) {
-                for (FnDecl *it = d->fn->next_inst; it; it = it->next_inst)
+                for (FnDecl *it = d->fn->next_inst; it; it = it->next_inst) {
                     sb_printf(h, "%s;\n", fn_proto(it, false));
+                    fn_value_hdr(h, it->inst_decl, it);
+                }
             } else {
                 sb_printf(h, "%s;\n", fn_proto(d->fn, false));
+                fn_value_hdr(h, d, d->fn);
             }
             break;
         case D_CLASS:
@@ -2977,9 +2997,14 @@ void emit_module(Module *m, bool is_entry, bool checks, EntryMode mode, SBuf *h,
         Decl *d = m->decls[i];
         if (d->kind == D_FN) {
             if (d->fn->ntyparams > 0) {
-                for (FnDecl *it = d->fn->next_inst; it; it = it->next_inst)
+                for (FnDecl *it = d->fn->next_inst; it; it = it->next_inst) {
                     emit_fn(&base, it, NULL, &code);
-            } else emit_fn(&base, d->fn, NULL, &code);
+                    fn_value_defs(&code, it->inst_decl, it);
+                }
+            } else {
+                emit_fn(&base, d->fn, NULL, &code);
+                fn_value_defs(&code, d, d->fn);
+            }
         }
         else if (d->kind == D_STRUCT) {
             /* An inline-able method's body goes to the HEADER so every module

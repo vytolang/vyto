@@ -40,7 +40,6 @@ or the build setup, not in your syntax.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `'v_<mod>_<fn>__c' undeclared` / `__w undeclared` | the same named function is passed as a closure value from **two modules** | do every such conversion in one module, or pass `(x) => fn(x)` in the second |
 | a fix to a library `.vt` has no effect | a stale `.vyto-cache` object | `vytoc run app.vt --clean`, or `make clean-cache` in the compiler repo |
 | link errors after switching `--cc` | objects are keyed on release/debug, not on the compiler | `--clean`, and cross-compile with `--target <triple>` |
 | `'long'` values wrong only on Windows | a shim declares `long` where the extern says `i64` | `int64_t` in C, or bind it as `clong` |
