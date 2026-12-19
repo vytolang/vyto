@@ -23,13 +23,20 @@ compiling each mistake. Find the message, then apply the fix.
 | `switch on enum 'E' does not handle E.B — add the arm(s), or a 'default'` | an enum switch that isn't exhaustive | add the arm, or `default: { }` |
 | `type mismatch in let: expected int, got null` | `null` for a value type | value types can't be null. Use a sentinel such as `-1`, or a class/`T?` |
 | `unknown class 'P'` on `new P(...)` | `P` is a `struct` | structs take no `new`: `P(1)` |
-| `unknown name 'x'` / `unknown function 'f'` | a typo, a missing import, or a name the module doesn't export | an import of a name that doesn't exist is **not** reported until the name is used, so check `grep '^export' lib/vyto/<path>.vt` |
+| `unknown name 'x'` / `unknown function 'f'` | a typo, or a missing import | add the import; `grep '^export' lib/vyto/<path>.vt` lists a module's names |
+| `"m" has no 'x'` (maybe `— did you mean 'y'?`) | the import names something the module doesn't declare or re-export | fix the name; this is checked at the import, used or not |
+| `'readfile' is a builtin and needs no import` | a builtin (`readfile`, `isdir`, `args`, `byte_comp`, ...) listed in an import | drop it from the list |
 | `named arguments are not supported on builtin calls` | `print(s: "x")` | builtins are positional only |
 | `cannot assign to constant 'K'` | assigning to a `const` | use `let`, or a field |
 | `expected expression, got token` | `i++` | `i += 1`. There is no `++` or `--` |
 | `expected ';', got token` | a `? :` ternary | use `if` / `else` with a `let` before it |
 | `expected '{', got token` | `import * from ...` | only named imports: `import { a, b } from "m";` |
 | `expected ';', got identifier` (pointing at the next line) | a missing `;` at the end of the line before | add it, because statements need `;` |
+| `'f' is declared here and also imported from "m"` | the module defines a name it also imports | rename the local one, or drop it from the import. The local one used to win silently |
+| `'f' is imported twice (from "a" and "b")` | two imports bring in different declarations under one name | drop one |
+| `unknown escape '\d': write '\\d' ...` | a backslash in a `"..."` string **or a backtick template** that is not `\n \t \r \\ \" \0 \xHH` (or `` \` `` in a template) | double it, as the message says. Regexes and Windows paths in templates need this since 2026-12-18 |
+| `writefile's result says whether the write happened` | `writefile(p, d);` (or `appendfile`) as a statement | `if (!writefile(p, d)) { ... }`, or `let _ = writefile(p, d);` when the write may fail harmlessly |
+| `'x' is declared 'string?' and may be null here` after `file_read` | the checked readers return optionals | `if (t == null) { ... return; }` before using it |
 | `cannot resolve import "x/y"; searched: ...` | the path isn't under any root | check the directory name (the import prefix *is* the directory name) and pass the **parent** of a checkout to `--modpath` |
 
 ## C compiler errors after a successful check

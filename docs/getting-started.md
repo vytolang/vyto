@@ -181,6 +181,15 @@ during teardown, or keep the back-reference `weak`.
   `vyto/ui/chart`, `vyto/ui/datatable`.
 - Third-party packages live in a **package root** — a directory that *contains*
   packages, exactly as `lib/` contains `vyto/`.
+- An imported name must exist in that module (declared there, or imported
+  by it and so re-exported); a typo is reported at the import, with the
+  nearest real name. Builtins such as `readfile` are never imported.
+- An imported name is one of the module's own names. Declaring a `fn`, class
+  or const with the same name, or importing two different things under one
+  name, is a compile error, so a call always goes where it reads.
+- An imported function can be passed where a closure is expected (`apply(twice,
+  3)`) from any number of modules; they all get the same closure, so `==`
+  between them is true.
 
 An import is resolved by probing, in order:
 

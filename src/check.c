@@ -204,6 +204,19 @@ static Decl *mod_lookup(Module *m, const char *name) {
     return NULL;
 }
 
+/* Builtin free functions: positional-only, and never imported. Keep in sync
+   with the builtin chain in check_call. */
+static const char *positional_builtins[] = {
+    "print", "panic", "str", "cthunk", "cthunk_last", "readfile", "readlines",
+    "listdir", "isdir", "writefile", "appendfile", "bytes", "strbytes", "args",
+    "is_release", "byte_comp", "file_read", "file_lines", "dir_list", NULL};
+
+static bool is_builtin_fn(const char *n) {
+    for (int i = 0; positional_builtins[i]; i++)
+        if (n == intern(positional_builtins[i])) return true;
+    return false;
+}
+
 /* ---------------- type resolution ---------------- */
 
 static StructDecl *instantiate_struct(StructDecl *g, Type **args, int nargs, Loc use);
@@ -1587,10 +1600,6 @@ static Type *check_call(Ctx *c, Expr *e, Type *expected) {
            label would be silently ignored. Keep in sync with the chain below
            (user fns resolved via mod_lookup DO support named arguments). */
         if (e->arg_names) {
-            static const char *positional_builtins[] = {
-                "print", "panic", "str", "cthunk", "cthunk_last", "readfile", "readlines",
-                "listdir", "isdir", "writefile", "appendfile", "bytes", "args", "is_release",
-                "byte_comp", NULL};
             for (int i = 0; positional_builtins[i]; i++)
                 if (n == intern(positional_builtins[i]))
                     fatal_at(e->loc, "named arguments are not supported on builtin calls");
@@ -3716,6 +3725,49 @@ static void check_const(Module *m, Decl *d) {
         fatal_at(e->loc, "const initializer type mismatch");
 }
 
+/* Edit distance, capped: enough to tell a typo from a different name. */
+static int name_distance(const char *a, const char *b) {
+    int la = (int)strlen(a), lb = (int)strlen(b);
+    if (la > 63 || lb > 63) return 99;
+    int row[64];
+    for (int j = 0; j <= lb; j++) row[j] = j;
+    for (int i = 1; i <= la; i++) {
+        int prev = row[0];
+        row[0] = i;
+        for (int j = 1; j <= lb; j++) {
+            int cur = row[j];
+            int ca = a[i - 1], cb = b[j - 1];
+            if (ca >= 'A' && ca <= 'Z') ca += 32;   /* case alone counts as close */
+            if (cb >= 'A' && cb <= 'Z') cb += 32;
+            int sub = prev + (ca == cb ? 0 : 1);
+            int del = row[j] + 1, ins = row[j - 1] + 1;
+            row[j] = sub < del ? (sub < ins ? sub : ins) : (del < ins ? del : ins);
+            prev = cur;
+        }
+    }
+    return row[lb];
+}
+
+/* The module's own name, or one it imports, closest to `want`; NULL when
+   nothing is within a couple of edits (or a third of the name). */
+static const char *nearest_name(Module *m, const char *want) {
+    const char *best = NULL;
+    int bestd = 99, limit = (int)strlen(want) / 3;
+    if (limit < 2) limit = 2;
+    for (int i = 0; i < m->ndecls; i++) {
+        Decl *d = m->decls[i];
+        const char **names = &d->name;
+        int nn = 1;
+        if (d->kind == D_IMPORT) { names = d->import_names; nn = d->nimport_names; }
+        else if (d->kind == D_LINK || !d->name) continue;
+        for (int k = 0; k < nn; k++) {
+            int dist = name_distance(want, names[k]);
+            if (dist < bestd) { bestd = dist; best = names[k]; }
+        }
+    }
+    return bestd <= limit ? best : NULL;
+}
+
 void check_all(Module *mods, Module *entry) {
     /* duplicate top-level names within each module */
     for (Module *m = mods; m; m = m->next) {
@@ -3727,6 +3779,58 @@ void check_all(Module *mods, Module *entry) {
                 if (b->kind == D_IMPORT || b->kind == D_LINK) continue;
                 if (a->name == b->name)
                     fatal_at(a->loc, "duplicate top-level name '%s'", a->name);
+            }
+        }
+        /* Every imported name has to exist in its module (declared there or
+           re-exported by it). Before this check a missing one was reported
+           only where it was used, and an unused one never: a typo or a
+           rename upstream sat in the import list unnoticed. */
+        for (int i = 0; i < m->ndecls; i++) {
+            Decl *imp = m->decls[i];
+            if (imp->kind != D_IMPORT) continue;
+            for (int j = 0; j < imp->nimport_names; j++) {
+                const char *n = imp->import_names[j];
+                if (mod_lookup(imp->import_module, n)) continue;
+                if (is_builtin_fn(n))
+                    fatal_at(imp->loc, "'%s' is a builtin and needs no import: drop it from "
+                             "this list (\"%s\" has no '%s')", n, imp->import_path, n);
+                const char *near = nearest_name(imp->import_module, n);
+                if (near)
+                    fatal_at(imp->loc, "\"%s\" has no '%s' — did you mean '%s'?",
+                             imp->import_path, n, near);
+                fatal_at(imp->loc, "\"%s\" has no '%s'", imp->import_path, n);
+            }
+        }
+        /* An imported name is a top-level name too. Before this check the
+           module's own declaration silently won, so the import did nothing
+           and the call went somewhere the reader did not expect. */
+        for (int i = 0; i < m->ndecls; i++) {
+            Decl *imp = m->decls[i];
+            if (imp->kind != D_IMPORT) continue;
+            for (int j = 0; j < imp->nimport_names; j++) {
+                const char *n = imp->import_names[j];
+                Decl *own = mod_lookup_own(m, n);
+                if (own)
+                    fatal_at(own->loc, "'%s' is declared here and also imported from \"%s\" "
+                             "(line %d): rename this one, or drop the import",
+                             n, imp->import_path, imp->loc.line);
+                for (int k = 0; k <= i; k++) {
+                    Decl *other = m->decls[k];
+                    if (other->kind != D_IMPORT) continue;
+                    int upto = k == i ? j : other->nimport_names;
+                    for (int q = 0; q < upto; q++) {
+                        if (other->import_names[q] != n) continue;
+                        /* The same declaration twice (a repeat, or a re-export
+                           reached two ways) cannot mislead: generated code such as
+                           vytoweb's merged views repeats imports, so it is allowed. */
+                        if (other->import_module == imp->import_module ||
+                            mod_lookup(other->import_module, n) ==
+                            mod_lookup(imp->import_module, n))
+                            continue;
+                        fatal_at(imp->loc, "'%s' is imported twice (from \"%s\" and \"%s\"): "
+                                 "drop one", n, other->import_path, imp->import_path);
+                    }
+                }
             }
         }
     }
