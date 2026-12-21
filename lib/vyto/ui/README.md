@@ -34,7 +34,7 @@ less.
 |---|---|
 | `ui/core` | `Size`, `BoxConstraints`, `Theme`, `Painter`/`SurfacePainter`, the `Widget` base class, `Window`, the pluggable-shape `Chrome` classes + `Skin` |
 | `ui/anim` | `Tween`/`Animator`/easing — the animation clock |
-| `ui/scrollbar` | `Scrollbar` — edge-snapping, geometry-only, never forms a ref cycle with its owner |
+| `ui/scrollbar` | `Scrollbar` — edge-snapping, geometry-only, never forms a ref cycle with its owner. An `always` bar keeps its track on screen when nothing overflows and its owner leaves a strip for it (`scrollbar_gutter`); ScrollView's and ListView's are `always` |
 | `ui/layout` | `Column`, `Row`, `Spacer`, `Padding`, `Center`, `Container`, `Align`, `Stack`/`Positioned`, `Wrap`, `Grid`, `Flexible`, `Divider`, `ScrollView`, `ListView` |
 | `ui/form` | `Label`, `Button`, `TextField`, `SearchField`, `Checkbox`, `ListBox`, `TextArea`, `RadioButton`/`RadioGroup`, `Switch`, `SegmentedControl`, `Stepper`, `Dropdown`, `ProgressBar`, `Slider` |
 | `ui/menu` | `MenuItem`, `Menu`, `MenuBar`, `MenuPopup` |
