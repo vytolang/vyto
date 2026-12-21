@@ -47,7 +47,7 @@ less.
 | `ui/datatable` | `DataTable` — a virtualized grid over a native columnar `DataFrame` (`vyto/data/frame`); millions of rows, only the visible cells cost anything |
 | `ui/gallery` | `ImageGallery` / `GalleryViewer` — thumbnail grid + full-screen zoom/pan viewer |
 | `ui/nav` | `TabView`, `Accordion`, `Toolbar`, `StatusBar`, `Breadcrumb`, `NavRail` |
-| `ui/calendar` | `DatePicker`: a month of days to tap, one date or a range (start, then end) |
+| `ui/calendar` | `DatePicker`: a month of days to tap, one date or a range (start, then end); `DateBox`: a text field that opens one under itself (`not_before` for a To box); `DatePopover`: that calendar beside anything else, a grid cell say |
 | `ui/feedback` | `ConfirmDialog`, `InputDialog`, `Popover`, `Tooltip`, `Toast`, `ContextMenu`, `AlertBanner` |
 | `ui/functions` | terse factory functions (`col`, `row`, `grid`, `label`, `button`, …) over the `new X(...)` constructors |
 | `ui/skins/{ios,material,macos,vyto}` | OS-look `Skin` + paired `Theme` presets |

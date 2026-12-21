@@ -14,8 +14,21 @@
 // The arrows (and Page Up / Page Down) change the month; days of the months
 // either side are shown muted, and a tap on one moves there. The widget
 // never draws hover, so it costs nothing while the pointer moves over it.
+//
+// DateBox is a text field that opens a DatePicker under itself when
+// clicked (or on Down), for a form: the date can still be typed. A tap
+// fills the box and closes the calendar. `not_before(other)` keeps a "To"
+// box from taking a day before its "From" box's. How a date reads in the
+// box is the app's: override show_date / read_date (the default is
+// "YYYY-MM-DD"). DatePopover is that calendar on its own, to open beside
+// anything else, a grid cell say:
+//
+//     let to = new DateBox("To", today).not_before(from);
+//     to.onPick = (d) => { print("to " + d); };
 import { Widget, Theme, Size, Painter, WEIGHT } from "vyto/ui/core";
-import { Rect, contains, mix, KEY_PAGEUP, KEY_PAGEDOWN } from "vyto/surface";
+import { TextField } from "vyto/ui/form";
+import { Popover } from "vyto/ui/feedback";
+import { Rect, contains, mix, KEY_PAGEUP, KEY_PAGEDOWN, KEY_ENTER, KEY_TAB, KEY_DOWN } from "vyto/surface";
 import { str_cmp } from "vyto/util/text";
 
 const MONTH_NAMES: string = "January February March April May June July August September October November December";
@@ -76,6 +89,7 @@ export class DatePicker extends Widget {
     want_end: bool;       // a range's next tap sets its end
     today: string;        // ringed; "" none
     min: string;          // days before it cannot be picked; "" none
+    max: string;          // days after it cannot be picked; "" none
     view_y: int;          // the month on screen
     view_m: int;
     week_start: int;      // 0 Sunday, 1 Monday (the default)
@@ -90,6 +104,7 @@ export class DatePicker extends Widget {
         this.want_end = false;
         this.today = "";
         this.min = "";
+        this.max = "";
         this.view_y = 2000;
         this.view_m = 1;
         this.week_start = 1;
@@ -102,6 +117,7 @@ export class DatePicker extends Widget {
 
     builder fn ranged(on: bool) { this.range = on; return this; }
     builder fn earliest(d: string) { this.min = d; return this; }
+    builder fn latest(d: string) { this.max = d; return this; }
     builder fn weeks_from(day: int) { this.week_start = day % 7; return this; }
 
     override fn shows_hover(): bool { return false; }
@@ -178,7 +194,17 @@ export class DatePicker extends Widget {
                     this.cell_w(), this.cell_h());
     }
 
-    fn can_pick(d: string): bool { return d != "" && (this.min == "" || str_cmp(d, this.min) >= 0); }
+    fn can_pick(d: string): bool {
+        return d != "" && (this.min == "" || str_cmp(d, this.min) >= 0) && (this.max == "" || str_cmp(d, this.max) <= 0);
+    }
+
+    // The day under (x, y), or "" off the grid.
+    fn date_under(x: int, y: int): string {
+        for (let i in 0..42) {
+            if (contains(this.cell_rect(i), x, y)) { return this.date_at(i); }
+        }
+        return "";
+    }
 
     // A tap on day `d`: one date; or a range's start, then its end.
     fn pick(d: string) {
@@ -273,4 +299,214 @@ export class DatePicker extends Widget {
     }
 
     override fn drop_handlers() { this.onChange = null; }
+}
+
+// A DatePicker in a floating panel under `at` (above it when there is no
+// room below), for one date. A tap on a day that can be picked closes it,
+// after filling its owner box if it has one, then calls onPick. Escape or a
+// click elsewhere closes it with nothing picked; that click still goes on to
+// what it landed on, except on the owner box, which would open it again.
+export class DatePopover extends Popover {
+    picker: DatePicker;
+    at: Rect;
+    owner: weak DateBox;      // the box it fills and types into; null for none
+    onPick: fn(string);
+
+    fn init(at: Rect, today: string, value: string) {
+        super.init(at.x, at.y + at.h);
+        this.at = at;
+        this.owner = null;
+        this.onPick = null;
+        this.picker = new DatePicker(today);
+        this.picker.set_dates(value, "");
+        this.add(this.picker);
+    }
+
+    builder fn earliest(d: string) { this.picker.min = d; this.show_floor(); return this; }
+    builder fn latest(d: string) { this.picker.max = d; return this; }
+
+    // With nothing picked, the month shown is the first one that can be:
+    // a "To" calendar opens on its "From" date's month, not on today's.
+    fn show_floor() {
+        let p = this.picker;
+        if (p.first != "" || p.min == "" || (p.today != "" && str_cmp(p.today, p.min) >= 0)) { return; }
+        p.show_month(p.min.slice(0, 4).to_int(), p.min.slice(5, 7).to_int());
+    }
+
+    override fn passes_click(x: int, y: int): bool {
+        let o = this.owner;
+        return o == null || !contains(o.bounds, x, y);
+    }
+
+    override fn place(s: Painter, th: Theme) {
+        let ps = this.picker.measure(s, th);
+        let pad = this.dp(8.0);
+        let w = ps.w + 2.0 * pad;
+        let h = ps.h + 2.0 * pad;
+        let gap = this.dp(4.0);
+        let x = this.at.x;
+        let y = this.at.y + this.at.h + gap;
+        if (y + h > s.height()) { y = this.at.y - h - gap; }
+        if (x + w > s.width()) { x = s.width() - w; }
+        if (x < 0.0) { x = 0.0; }
+        if (y < 0.0) { y = 0.0; }
+        this.bounds = Rect(x, y, w, h);
+        this.picker.arrange(s, th, Rect(x + pad, y + pad, ps.w, ps.h));
+    }
+
+    override fn on_click(x: int, y: int): bool {
+        if (!contains(this.picker.bounds, x, y)) { return true; }
+        let d = this.picker.date_under(x, y);
+        let ok = this.picker.can_pick(d);
+        this.picker.on_click(x, y);
+        if (ok) { this.picked(d); }
+        return true;
+    }
+
+    // Day `d` taken: the box filled, the app told, the calendar closed.
+    fn picked(d: string) {
+        let w = this.win;
+        let o = this.owner;
+        let cb = this.onPick;
+        if (o != null) {
+            o.set_date(d);
+            o.invalidate();
+            if (o.onPick != null) { o.onPick(d); }
+        }
+        if (cb != null) { cb(d); }
+        if (w != null) { w.dismiss_overlay(); }
+    }
+
+    // Page Up / Page Down change the month. Enter and Tab close it and go on
+    // as if it were not there. Anything else is typing for the owner box, and
+    // the calendar follows what is typed. With no owner box, typing closes it
+    // and goes to what has the focus (a grid cell's own editor, say).
+    override fn on_key(k: int, ch: string): bool {
+        if (k == KEY_PAGEUP || k == KEY_PAGEDOWN) { return this.picker.on_key(k, ch); }
+        let w = this.win;
+        if (k == KEY_ENTER || k == KEY_TAB || this.owner == null) {
+            if (w != null) {
+                w.dismiss_overlay();
+                w.on_key_ev(k, ch);
+            }
+            return true;
+        }
+        let o = this.owner;
+        if (o == null) { return true; }
+        let r = o.on_key(k, ch);
+        this.picker.set_dates(o.date(), "");
+        this.show_floor();
+        o.invalidate();
+        return r;
+    }
+
+    override fn drop_handlers() {
+        super.drop_handlers();
+        this.onPick = null;
+    }
+}
+
+// A text field for one date that opens a calendar under itself when
+// clicked, or on Down. Typing still works, and the calendar follows it.
+// `today` is ringed, and the month shown when the box is empty.
+export class DateBox extends TextField {
+    today: string;
+    min: string;              // the earliest day the calendar offers; "" none
+    max: string;              // the latest; "" none
+    after: weak DateBox;      // not_before: its date is the earliest too
+    onPick: fn(string);       // a day picked on the calendar ("YYYY-MM-DD")
+
+    fn init(placeholder: string, today: string) {
+        super.init(placeholder);
+        this.today = today;
+        this.min = "";
+        this.max = "";
+        this.after = null;
+        this.onPick = null;
+        // room for the calendar mark
+        this.pad_r = 30;
+    }
+
+    builder fn earliest(d: string) { this.min = d; return this; }
+    builder fn latest(d: string) { this.max = d; return this; }
+    builder fn not_before(b: DateBox) { this.after = b; return this; }
+
+    // How a date reads in the box, and back: "YYYY-MM-DD" unless the app
+    // says otherwise. read_date gives "" for anything that is not a date.
+    virtual fn show_date(ymd: string): string { return ymd; }
+    virtual fn read_date(t: string): string {
+        let x = t.trim();
+        if (is_ymd(x)) { return x; }
+        return "";
+    }
+
+    // The date in the box ("YYYY-MM-DD"), or "" when it holds none.
+    fn date(): string { return this.read_date(this.text); }
+
+    fn set_date(ymd: string) {
+        if (ymd == "") { this.set_text(""); } else { this.set_text(this.show_date(ymd)); }
+    }
+
+    // The earliest day offered now: its own, or the box it follows if later.
+    fn floor(): string {
+        let m = this.min;
+        let b = this.after;
+        if (b != null) {
+            let f = b.date();
+            if (f != "" && (m == "" || str_cmp(f, m) > 0)) { m = f; }
+        }
+        return m;
+    }
+
+    fn open_calendar() {
+        let w = this.win;
+        if (w == null) { return; }
+        let p = new DatePopover(this.bounds, this.today, this.date()).earliest(this.floor()).latest(this.max);
+        p.owner = this;
+        w.open_overlay(p);
+    }
+
+    override fn on_click(x: int, y: int): bool {
+        super.on_click(x, y);
+        this.open_calendar();
+        return true;
+    }
+
+    // A double-click (or a long press) selects the whole date, to type over,
+    // and keeps the calendar: TextField's would open its selection toolbar,
+    // which as the window's one overlay would close the calendar.
+    override fn on_double_click(x: int, y: int): bool {
+        this.select_all();
+        this.invalidate();
+        let w = this.win;
+        if (w != null && w.overlay == null) { this.open_calendar(); }
+        return true;
+    }
+
+    override fn on_long_press(x: int, y: int): bool { return this.on_double_click(x, y); }
+
+    override fn on_key(k: int, ch: string): bool {
+        if (k == KEY_DOWN) { this.open_calendar(); return true; }
+        return super.on_key(k, ch);
+    }
+
+    override fn render(s: Painter, th: Theme) {
+        this.draw_field(s, th);
+        // a small calendar at the right: a page, its top band and two rings
+        let u = this.dp(1.0);
+        let pw = 14.0 * u;
+        let ph = 13.0 * u;
+        let x = this.bounds.x + this.bounds.w - 10.0 * u - pw;
+        let y = this.bounds.y + (this.bounds.h - ph) / 2.0 + u;
+        let col = th.on_surface_muted;
+        s.stroke_round(Rect(x, y, pw, ph), 2.0 * u, 1.2 * u, col);
+        s.fill(Rect(x, y + u, pw, 3.0 * u), col);
+        s.fill(Rect(x + 3.0 * u, y - 2.0 * u, 1.5 * u, 3.0 * u), col);
+        s.fill(Rect(x + pw - 4.5 * u, y - 2.0 * u, 1.5 * u, 3.0 * u), col);
+    }
+
+    override fn drop_handlers() {
+        super.drop_handlers();
+        this.onPick = null;
+    }
 }
