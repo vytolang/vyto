@@ -48,14 +48,13 @@ either do that arithmetic in an unsigned type, which wraps by definition in
 both modes, or ask the C compiler for wrapping semantics:
 
 ```sh
-vytoc build app.vt --release --cc 'cc -fwrapv' --clean
+vytoc build app.vt --release --cc 'cc -fwrapv'
 ```
 
 `-fwrapv` is not the default because it can block some loop optimisations;
-it is opt-in for the programs that need it. **`--clean` is not optional the
-first time.** The cache rebuilds your modules' objects only when their source
-changes, not when `--cc` does, so without it a previously built app keeps
-objects compiled without `-fwrapv` and the flag silently does nothing.
+it is opt-in for the programs that need it. The compile command is part of
+every cached object's key, so the flag takes effect on the next build — no
+`--clean` needed.
 
 Unsigned arithmetic always wraps, in both build modes, by definition:
 

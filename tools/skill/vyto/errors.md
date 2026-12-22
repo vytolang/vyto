@@ -47,8 +47,8 @@ or the build setup, not in your syntax.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| a fix to a library `.vt` has no effect | a stale `.vyto-cache` object | `vytoc run app.vt --clean`, or `make clean-cache` in the compiler repo |
-| link errors after switching `--cc` | objects are keyed on release/debug, not on the compiler | `--clean`, and cross-compile with `--target <triple>` |
+| a fix to a library `.vt` has no effect | the import resolves a different copy of the module (objects are keyed on exact input, so it is not the cache) | check `vyto_modules/`, `--modpath`/`$VYTO_PATH` and `$VYTO_HOME` |
+| link errors after switching `--cc` to a cross compiler | the target triple, not `--cc`, picks `native/<triple>/` libraries, `#link` conditions and link flags | cross-compile with `--target <triple>` |
 | `'long'` values wrong only on Windows | a shim declares `long` where the extern says `i64` | `int64_t` in C, or bind it as `clong` |
 | a package's `.c` fails only on one target | every `native/src/*.c` compiles on every target | wrap the body in `#ifdef`, or move it to `native/<triple>/src/` |
 | a `#link` library missing on one target | `#link ... if "linux"` is an OS-prefix match and doesn't match `android-*` | add a condition for that target |

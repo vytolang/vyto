@@ -1429,20 +1429,99 @@ else
     echo "FAIL overflow_trap_debug (expected a panic, got: $got)"
     fail=1
 fi
-# Built from a private copy: -fwrapv only reaches a module object that is
-# compiled fresh (the cache does not key module objects on --cc), and --clean
-# on tests/fixtures/ would race the other fixtures this suite builds there.
+# Built release WITHOUT -fwrapv first, then with it and no --clean. Module
+# objects used to be keyed on release/debug only, so the second build reused the
+# first's objects and the flag silently never reached user code — docs told
+# people to add --clean. The compile command is part of an object's key now, so
+# the -fwrapv build has to compile the module itself: asserted on the --verbose
+# command line, not only on the result, because gcc -O2 may happen to wrap
+# without the flag and the output alone would then prove nothing (measured:
+# it does, with the key fault-injected). The private VYTO_OBJ_CACHE starts
+# empty every run, so the plain build's object is the only one a broken key
+# could hand back — in the shared cache, last run's -fwrapv object would be
+# found and nothing would compile even when everything is right.
 wrapv_dir=tests/tmp/wrapv
 rm -rf "$wrapv_dir"
 mkdir -p "$wrapv_dir"
 cp tests/fixtures/overflow_trap.vt "$wrapv_dir/"
-got=$(./vytoc run "$wrapv_dir/overflow_trap.vt" --release --cc "cc -fwrapv" 2>&1)
-if echo "$got" | grep -q -- "-9223372036854775808"; then
+VYTO_OBJ_CACHE="$wrapv_dir/obj" ./vytoc build "$wrapv_dir/overflow_trap.vt" --release \
+    -o "$wrapv_dir/plain" >/dev/null 2>&1
+log=$(VYTO_OBJ_CACHE="$wrapv_dir/obj" ./vytoc build "$wrapv_dir/overflow_trap.vt" --release \
+          --cc "cc -fwrapv" --verbose -o "$wrapv_dir/wrapv" 2>&1)
+got=$("$wrapv_dir/wrapv" 2>&1)
+if echo "$got" | grep -q -- "-9223372036854775808" &&
+   echo "$log" | grep -q -- "-fwrapv.* -c -o .*mod_overflow_trap\.c$"; then
     echo "PASS overflow_wrap_release"
 else
-    echo "FAIL overflow_wrap_release (expected -fwrapv wrap to i64 min, got: $got)"
+    echo "FAIL overflow_wrap_release (-fwrapv did not reach the module object, or no wrap: $got)"
     fail=1
 fi
+
+# --- module objects are keyed on the headers they include, transitively ---
+#
+# A struct gains a leading field in util.vt. main.vt's emitted C is
+# byte-identical before and after — only mod_util.h moves — so an object key
+# that ignored included headers would link main's old object, compiled against
+# the old layout, and `p.x` would read the new leading field: "direct=7".
+# Asserts both the output and that main was really recompiled. Fault-injected
+# (headers dropped from the key) to confirm it fails. A private, empty object
+# cache, so a previous run's objects cannot satisfy either build.
+mk_dir=tests/tmp/modkey
+rm -rf "$mk_dir"; mkdir -p "$mk_dir"
+cat > "$mk_dir/util.vt" <<'MKEOF'
+struct P { x: int; }
+fn make(v: int): P { return P(v); }
+fn show(p: P): string { return "x=" + str(p.x); }
+MKEOF
+cat > "$mk_dir/main.vt" <<'MKEOF'
+import { P, make, show } from "util";
+fn main() { let p = make(41); print(show(p) + " direct=" + str(p.x)); }
+MKEOF
+got1=$(VYTO_OBJ_CACHE="$mk_dir/obj" ./vytoc run "$mk_dir/main.vt" 2>&1)
+cp "$mk_dir/.vyto-cache/main/mod_main.c" "$mk_dir/main_before.c" 2>/dev/null
+sed 's/struct P { x: int; }/struct P { pad: int; x: int; }/; s/return P(v);/return P(7, v);/' \
+    "$mk_dir/util.vt" > "$mk_dir/util.new" && mv "$mk_dir/util.new" "$mk_dir/util.vt"
+log=$(VYTO_OBJ_CACHE="$mk_dir/obj" ./vytoc build "$mk_dir/main.vt" --verbose -o "$mk_dir/app" 2>&1)
+got2=$("$mk_dir/app" 2>&1)
+if [ "$got1" = "x=41 direct=41" ] && [ "$got2" = "x=41 direct=41" ] &&
+   cmp -s "$mk_dir/main_before.c" "$mk_dir/.vyto-cache/main/mod_main.c" &&
+   echo "$log" | grep -q " -c -o .*mod_main\.c$"; then
+    echo "PASS module_key_follows_headers"
+else
+    echo "FAIL module_key_follows_headers (before: $got1; after a header-only change: $got2)"
+    cmp -s "$mk_dir/main_before.c" "$mk_dir/.vyto-cache/main/mod_main.c" ||
+        echo "  mod_main.c changed too, so this no longer isolates the header"
+    fail=1
+fi
+rm -rf "$mk_dir"
+
+# --- no shared cache: a shim restored with its OLD mtime must not stay stale ---
+#
+# With VYTO_OBJ_CACHE=off (or no writable shared cache) objects used to fall back
+# to newest-mtime rules. Inject a change into a package shim, build, then put the
+# original back with its original mtime (cp -p; git does the same on some
+# checkouts): the source is now OLDER than the injected object, so the mtime rule
+# kept linking the injected one — reproduced as "val=2" before the fallback was
+# keyed by content like the shared cache.
+sf_dir=tests/tmp/shimfallback
+rm -rf "$sf_dir"; mkdir -p "$sf_dir/pk/native/src"
+printf '#include <stdint.h>\nint64_t pk_val(void) { return 1; }\n' > "$sf_dir/pk/native/src/pk_shim.c"
+printf 'extern "C" { fn pk_val(): i64; }\nfn val(): int { return pk_val() as int; }\n' > "$sf_dir/pk/pk.vt"
+printf 'import { val } from "pk/pk";\nfn main() { print("val=" + str(val())); }\n' > "$sf_dir/main.vt"
+cp -p "$sf_dir/pk/native/src/pk_shim.c" "$sf_dir/orig.c"
+touch -d '2 hours ago' "$sf_dir/orig.c" "$sf_dir/pk/native/src/pk_shim.c"
+sf1=$(VYTO_OBJ_CACHE=off ./vytoc run "$sf_dir/main.vt" --modpath "$sf_dir" 2>&1)
+sed 's/return 1;/return 2;/' "$sf_dir/orig.c" > "$sf_dir/pk/native/src/pk_shim.c"
+sf2=$(VYTO_OBJ_CACHE=off ./vytoc run "$sf_dir/main.vt" --modpath "$sf_dir" 2>&1)
+cp -p "$sf_dir/orig.c" "$sf_dir/pk/native/src/pk_shim.c"
+sf3=$(VYTO_OBJ_CACHE=off ./vytoc run "$sf_dir/main.vt" --modpath "$sf_dir" 2>&1)
+if [ "$sf1" = "val=1" ] && [ "$sf2" = "val=2" ] && [ "$sf3" = "val=1" ]; then
+    echo "PASS shim_restore_fallback"
+else
+    echo "FAIL shim_restore_fallback (original: $sf1, injected: $sf2, restored with old mtime: $sf3)"
+    fail=1
+fi
+rm -rf "$sf_dir"
 
 # --- T? syntax: every type position, and composition with generics ---
 # Guards looks_like_type_args(): a missing T_QUESTION there breaks
@@ -2830,8 +2909,9 @@ fi
 # sections before the UI cache guard below, which wipes tests/ui/.vyto-cache
 # when anything under lib/ is newer than its stamp. So every run started the UI
 # section cold: measured at ~80 s of a 244 s run, on a tree where nothing had
-# changed. The checked-in copy is now compared instead of overwritten, and
-# suite_left_sources_alone at the end of this file catches a regression.
+# changed. (That guard is gone too, now that module objects are content-keyed.)
+# The checked-in copy is compared instead of overwritten, and
+# suite_left_sources_alone at the end of this file keeps tests out of lib/.
 ./vytobind lib/vyto/surface/native/src/vsurf.h \
     --lib X11@linux --lib dl@linux --lib X11@macos \
     --lib gdi32@windows --lib user32@windows --lib imm32@windows \
@@ -2897,42 +2977,13 @@ else
     fail=1
 fi
 
-# Start the UI section from a cold cache, but only when it would actually be
-# stale. These tests are the only ones that assert on lib/vyto/ui behaviour,
-# and a stale object here makes them validate the previous build instead of the
-# current one — observed in practice, with the suite reporting results one
-# edit-generation behind the source on disk. That risk is real and this guard
-# keeps it covered; what changed is the price.
-#
-# The cost was badly underestimated. "Only the first test pays the cold build"
-# is not what happens: emitted Vyto C is per-entry-file (generics are
-# monomorphized into the module that declared them), so each of the ~55 UI
-# tests compiles its own copy of the whole toolkit. Measured on this tree,
-# the UI section takes 370s from cold and 16s warm — a 23x difference, and
-# most of the entire suite's runtime.
-#
-# So wipe on the condition that matters: something the cache was built from is
-# newer than the cache. A stamp file rather than the directory's mtime, because
-# a directory's mtime only moves when its entries change, and a fully-cached
-# run adds no entries. Nested .vyto-cache dirs under lib/ are pruned so a
-# stray one from a manual run in a package directory cannot trigger a wipe.
-#
-# Sources checked: src (the compiler), lib (the stdlib), runtime, and the vytoc
-# binary itself — a rebuilt compiler can change the emitted C for unchanged
-# input, so its mtime has to count.
-ui_stamp=tests/ui/.vyto-cache/.suite-stamp
-if [ ! -f "$ui_stamp" ]; then
-    rm -rf tests/ui/.vyto-cache
-elif [ -n "$(find src lib runtime vytoc -name .vyto-cache -prune -o \
-                  -newer "$ui_stamp" -type f -print -quit 2>/dev/null)" ]; then
-    rm -rf tests/ui/.vyto-cache
-fi
-mkdir -p tests/ui/.vyto-cache
-# Stamped before the loop, not after: the sources are not changing while the
-# suite runs, and a run that dies partway then leaves a stamp older than
-# nothing in particular — the next run rebuilds only if a source moved, which
-# is the same rule. Use `make clean-cache` to force a cold one.
-touch "$ui_stamp"
+# There used to be a guard here that wiped tests/ui/.vyto-cache whenever src,
+# lib, runtime or vytoc was newer than a stamp, because the mtime-based module
+# cache could serve a stale object and the UI tests then validated the previous
+# build. Module objects are content-keyed now (src/main.c, "Vyto modules"): an
+# object is named by the bytes it was compiled from, so it cannot be stale, and
+# the wipe only threw away work — every UI test rebuilt the toolkit from cold.
+rm -f tests/ui/.vyto-cache/.suite-stamp
 
 # --- vyto/ui headless golden tests (VS_HEADLESS backend, scripted events) ---
 # Parallel: per-test .events/.expected, no shared writes. See par_run above.
@@ -2945,11 +2996,9 @@ for src in tests/ui/[0-9]*.vt; do
     # a leaf nothing else imports — so they are both the costliest and the
     # least likely to be broken by a change elsewhere.
     # Charts and mobile widgets each have their own runner (make test-charts,
-    # make test-mobile). Both are leaf packages nothing else imports, and both
-    # are expensive: every entry file compiles its own copy of the ui stack,
-    # because generics are monomorphized into the declaring module. Splitting
-    # them keeps `make test` usable as an inner-loop check without dropping any
-    # coverage. 53/54_dragscroll stay here — they exercise core.vt's on_drag,
+    # make test-mobile). Both are leaf packages nothing else imports. They were
+    # split out when every entry file compiled its own copy of the ui stack;
+    # module objects are shared by content now, so that cost is gone. 53/54_dragscroll stay here — they exercise core.vt's on_drag,
     # not the mobile package.
     case "$name" in *_chart_*|*_mobile_*) continue ;; esac
     printf '%s\n' "$name" >> "$ui_d/.queue"
@@ -3225,12 +3274,12 @@ fi
 
 # --- the suite must not write to its own inputs ---
 #
-# The UI cache guard wipes tests/ui/.vyto-cache whenever anything under src,
-# lib, runtime or the vytoc binary is newer than its stamp. A test that writes
-# there — even identical bytes — therefore makes every later run start the UI
-# section cold, and silently: everything still passes, only slower. That is
-# exactly what the vsurf binding check did for months. Anything a test needs to
-# generate belongs in tests/tmp.
+# A test that writes under src, lib or runtime is editing the thing under test,
+# and does it silently: everything still passes. The vsurf binding check did
+# exactly that for months, rewriting lib/vyto/surface/vsurf.vt on every run —
+# which, while a cache guard keyed on lib/ mtimes existed, also made every run
+# start the UI section cold. Anything a test needs to generate belongs in
+# tests/tmp.
 #
 # Editing a source file while the suite runs trips this too; the message says
 # so rather than pretending to know which happened.

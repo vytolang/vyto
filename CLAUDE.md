@@ -38,7 +38,7 @@ after touching its area, and all of them before a release:
 | Target | Covers | Split out because |
 |---|---|---|
 | `test-pack` | 36 checks over `src/vytopack` — install, manifest parsing, `audit`, and the URL/rev/dir rejection cases | shells out to `git` repeatedly. No network: it clones a throwaway repo it creates under `tests/tmp` |
-| `test-charts` | 21 golden cases over `lib/vyto/ui/chart.vt` | leaf package; every entry file compiles its own copy of the ui stack |
+| `test-charts` | 21 golden cases over `lib/vyto/ui/chart.vt` | leaf package nothing else imports |
 | `test-mobile` | 18 golden cases over `lib/vyto/mobile/android/ui.vt` | same, and the widgets need the headless surface |
 | `test-dev` | unit tests in `tests/unit/` written against `lib/vyto/dev/test` — assertions on values, not a stdout diff | the framework's own selftest is deliberately red, and four fixtures must be *reported* failing, so it needs its own verdict logic |
 | `test-win` | the windows-x64 portable slice | only *stages* into `tests/tmp/win-x64`; runs nothing. Copy it to a Windows box to execute |
@@ -78,12 +78,28 @@ the single example you care about directly:
 
 Save the full suite for the end of a task.
 
-### `.vyto-cache` serves stale objects on lib-only edits
+### Objects cannot be stale, so do not clear caches to "fix" a build
 
-Emitted C and objects are cached per entry-file directory. Editing only a
-library `.vt` does not always invalidate it, so a build can validate the
-*previous* code. **Before regenerating any golden `.expected`, run
-`make clean-cache`** — otherwise the golden records the stale build.
+Every compiled object — runtime, package shims, and Vyto modules — lives in the
+shared cache (`.vyto-cache/obj/`) under a key over exactly what the C compiler
+reads: the source bytes, every `mod_*.h` it includes (transitively, found by
+reading the emitted text), the runtime's digest, and the full compile command.
+Module objects use a 128-bit key (`src/main.c`, "Vyto modules"). Identical
+input means an identical object, so programs share them: a cold UI test is
+~2 s and the next one ~0.5 s, where each used to compile the whole toolkit.
+
+This replaced mtime rules that **did** serve stale objects (one-second mtimes,
+interrupted builds, `--cc` not in the key), which is why older notes say to run
+`make clean-cache` before regenerating goldens. That is no longer needed. If a
+library edit seems to have no effect, the import is resolving another copy of
+the module. Three regression tests pin the key: `module_key_follows_headers`
+(a header-only layout change must recompile the dependent),
+`overflow_wrap_release` (`-fwrapv` must reach the module without `--clean`) and
+`shim_restore_fallback` (with `VYTO_OBJ_CACHE=off`, a shim restored with its
+old mtime must not stay stale; the fallback is keyed the same way now). All
+three fail against the old code or a fault-injected key. Unused objects are
+swept after 14 days (`VYTO_OBJ_CACHE_DAYS`). Not in the key: the identity of
+the compiler binary behind `cc`.
 
 ## Layout
 
@@ -270,7 +286,7 @@ argument expressions. A receiver is stored first only when it runs code
 (`f().slice(...)`); a receiver that is a path (`this.items.push(g())`) is read
 after the arguments, on purpose. Template holes and array literals were
 already ordered the same way. `examples/123_eval_order.vt` checks it; run it
-with `--cc clang --clean` too, since `make test` is gcc only.
+with `--cc clang` too, since `make test` is gcc only.
 
 **`native/src/*.c` is globbed flat and every file compiles on every target.**
 There is no per-file platform filter. A platform-specific source must wrap its
@@ -299,15 +315,16 @@ nothing warns. Adding a triple means auditing all `#link` sites.
 
 **`--release` signed overflow is C undefined behaviour, not wrapping.** The
 debug check is dropped and the raw operator emitted; `-fwrapv` is opt-in, not
-default (it can block loop optimisations): `--cc 'cc -fwrapv' --clean`. The
-`--clean` matters — module objects are rebuilt on source change, not on a
-`--cc` change, so without it the flag silently never reaches user code. See
-`docs/types.md` "Integer overflow".
+default (it can block loop optimisations): `--cc 'cc -fwrapv'`. The compile
+command is part of every object's key, so no `--clean` is needed (it used to
+be: the flag silently never reached user code). See `docs/types.md` "Integer
+overflow".
 
-**Cross-compiling needs a triple, not just `--cc`.** Object filenames encode
-release/debug but not the compiler or triple, so `--cc <other-toolchain>`
-without `--target` silently reuses host objects and produces a bad link. The
-known triples are a closed table in `src/main.c` (`cross_cc_table`).
+**Cross-compiling needs a triple, not just `--cc`.** Objects are keyed on the
+compile command, so `--cc` alone no longer reuses host objects, but the triple
+still decides which `native/<triple>/` libraries, `#link` conditions and link
+flags apply: `--cc <other-toolchain>` without `--target` gives a host-shaped
+link. The known triples are a closed table in `src/main.c` (`cross_cc_table`).
 
 **Generics are monomorphized**, non-generic base classes only, no bounds.
 

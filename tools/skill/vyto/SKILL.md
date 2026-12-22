@@ -40,10 +40,10 @@ vytoc build app.vt --target windows-x64 -o app.exe   # cross-compile needs --tar
 
 - **Iterate on one file** with `vytoc run`. In the compiler repo, `make test`
   takes minutes, so run it at the end, not after each edit.
-- **Stale builds:** after editing a *library* `.vt`, the `.vyto-cache/` next
-  to the entry file can still hold the old code. If a fix "doesn't work", run
-  `--clean`, or `make clean-cache` in the compiler repo, before you debug any
-  further.
+- **No stale builds:** every compiled object is keyed on the exact C and
+  compile command it came from, so clearing caches never fixes anything. If a
+  library fix "doesn't work", the import is resolving a different copy of that
+  module — check `vyto_modules/`, `--modpath`/`$VYTO_PATH` and `$VYTO_HOME`.
 - **Finding packages:** an import is looked up in the importing file's own
   directory, then `--modpath` roots (or `$VYTO_PATH`), then a `vyto_modules/`
   found by walking up, then the stdlib. A root *contains* packages, so for a

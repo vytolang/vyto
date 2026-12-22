@@ -27,10 +27,11 @@ vytopack: vytoc $(wildcard src/vytopack/*.vt)
 test: vytoc vytobind
 	./tests/run_tests.sh
 
-# Split out of `make test`: both are leaf packages nothing else imports, and
-# both are expensive because every entry file compiles its own copy of the ui
-# stack. Run the matching one after touching lib/vyto/ui/chart.vt or
-# lib/vyto/mobile/android/ui.vt, and both before a release.
+# Split out of `make test`: both are leaf packages nothing else imports. (They
+# were also expensive while every entry file compiled its own copy of the ui
+# stack; shared module objects ended that.) Run the matching one after touching
+# lib/vyto/ui/chart.vt or lib/vyto/mobile/android/ui.vt, and both before a
+# release.
 test-charts: vytoc
 	./tests/run_tests_charts.sh
 

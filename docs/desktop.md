@@ -1066,7 +1066,7 @@ So you can plan around them:
 | `--bundle` | link prebuilt libraries (blend2d) into the exe instead of shipping DLLs |
 | `--gui` / `--console` | force a GUI program (no console window) or a console program. By default a program that imports `vyto/surface` (including through `vyto/ui`) is a GUI program |
 | `--verbose` | print every compiler command, and the installer's file list |
-| `--clean` | throw away this app's cache and rebuild from scratch |
+| `--clean` | throw away this app's generated C and executable and build again (compiled objects are keyed on their exact input and are reused) |
 
 Other commands:
 

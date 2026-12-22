@@ -15,7 +15,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#include <utime.h>
 
 static Module *g_modules; /* all loaded modules, entry first */
 
@@ -42,6 +44,8 @@ static const char *sanitize(const char *s) {
 }
 
 static Module *load_module(const char *path);
+static void obj_cache_touch(const char *obj);
+static bool has_suffix(const char *s, const char *suf);
 
 static bool file_exists(const char *path) {
     struct stat st;
@@ -296,6 +300,19 @@ static const char *find_obj_cache_dir(void) {
     return dir = NULL;
 }
 
+/* The per-program fallback for when there is no shared cache (VYTO_OBJ_CACHE=off,
+ * or nowhere writable): <entry cache>/obj, set by the build before anything
+ * compiles. It is keyed exactly like the shared one. It used to fall back to
+ * newest-mtime rules instead, and those served a stale shim object when a file
+ * was restored with its old mtime (cp -p, some git operations) — reproduced on
+ * a scratch package before this was changed. */
+static const char *g_local_obj_root;
+
+static const char *obj_root(void) {
+    const char *r = find_obj_cache_dir();
+    return r ? r : g_local_obj_root;
+}
+
 /* Digest every file directly in `d` (name and bytes, in readdir order made
  * deterministic by sorting) into `h`.
  *
@@ -389,8 +406,8 @@ static uint64_t dir_digest(const char *d, unsigned *uses) {
  * builds racing on the same key simply both compile and one wins. */
 static const char *cached_object(const char *csrc, uint64_t inputs, const char *cmd_head,
                                  const char *what, bool verbose, bool *compiled) {
-    const char *root = find_obj_cache_dir();
-    if (!root) return NULL;            /* NULL means "no shared cache", nothing else */
+    const char *root = obj_root();
+    if (!root) return NULL;            /* only before the build has set a fallback */
 
     uint64_t h = inputs;
     h ^= fnv1a(cmd_head, strlen(cmd_head));
@@ -401,7 +418,7 @@ static const char *cached_object(const char *csrc, uint64_t inputs, const char *
     const char *shard = arena_printf(&g_arena, "%s/%02x", root, (unsigned)(h >> 56) & 0xff);
     mkdir(shard, 0755);
     const char *obj = arena_printf(&g_arena, "%s/%016llx.o", shard, (unsigned long long)h);
-    if (file_exists(obj)) return obj;
+    if (file_exists(obj)) { obj_cache_touch(obj); return obj; }
 
     const char *tmp = arena_printf(&g_arena, "%s/%016llx.o.tmp.%d", shard,
                                    (unsigned long long)h, (int)getpid());
@@ -548,12 +565,126 @@ static void run_compile_jobs(bool verbose) {
     g_ncjobs = 0;
 }
 
+/* ---- object cache upkeep ----
+ *
+ * A content-addressed cache only ever grows: every edit to a module produces a
+ * new key and leaves the old object behind. So a hit refreshes the object's
+ * mtime (obj_cache_touch), which makes mtime mean "last used", and once a day a
+ * build sweeps out what has not been used for VYTO_OBJ_CACHE_DAYS (default 14).
+ *
+ * The sweep can race a build that is just reaching for an object it found: that
+ * build touched it first, so the object is fresh unless the sweep's stat came
+ * in between the two. The window is a few microseconds, needs an object unused
+ * for two weeks, and fails loudly (the link cannot find the file) rather than
+ * linking anything wrong. */
+static void obj_cache_touch(const char *obj) {
+    utime(obj, NULL);
+}
+
+static void obj_cache_sweep(const char *root) {
+    const char *stamp = arena_printf(&g_arena, "%s/.last-sweep", root);
+    struct stat st;
+    time_t now = time(NULL);
+    if (stat(stamp, &st) == 0 && now - st.st_mtime < 24 * 3600) return;
+    /* Claim the sweep before doing it, so builds starting meanwhile skip it. */
+    FILE *f = fopen(stamp, "w");
+    if (!f) return;
+    fclose(f);
+
+    long days = 14;
+    const char *e = getenv("VYTO_OBJ_CACHE_DAYS");
+    if (e && *e && atol(e) >= 1) days = atol(e);
+    time_t cutoff = now - (time_t)days * 24 * 3600;
+    time_t tmp_cutoff = now - 24 * 3600;   /* a compile's temporary lives seconds */
+
+    DIR *rd = opendir(root);
+    if (!rd) return;
+    struct dirent *sd;
+    while ((sd = readdir(rd))) {
+        if (strlen(sd->d_name) != 2 || !isxdigit((unsigned char)sd->d_name[0]) ||
+            !isxdigit((unsigned char)sd->d_name[1]))
+            continue;   /* shards only: never walk anything else under the root */
+        const char *shard = arena_printf(&g_arena, "%s/%s", root, sd->d_name);
+        DIR *dp = opendir(shard);
+        if (!dp) continue;
+        struct dirent *de;
+        while ((de = readdir(dp))) {
+            const char *p = arena_printf(&g_arena, "%s/%s", shard, de->d_name);
+            if (strstr(de->d_name, ".tmp.")) {
+                if (stat(p, &st) == 0 && st.st_mtime < tmp_cutoff) unlink(p);
+                continue;
+            }
+            if (!has_suffix(de->d_name, ".o")) continue;
+            if (stat(p, &st) != 0 || st.st_mtime >= cutoff) continue;
+            unlink(p);
+            /* its sidecar goes with it; the sidecar's own mtime means nothing */
+            size_t n = strlen(p);
+            char *side = arena_printf(&g_arena, "%.*s.txt", (int)(n - 2), p);
+            unlink(side);
+        }
+        closedir(dp);
+    }
+    closedir(rd);
+}
+
+/* ---- 128-bit content keys for module objects ----
+ *
+ * Two 64-bit lanes of different construction: FNV-1a byte at a time, and a
+ * word-at-a-time multiply-rotate hash finished with murmur3's fmix64. A
+ * collision would link one module's object in place of another's, silently,
+ * so the key is wider than the 64-bit one the shim objects use: those are
+ * counted in hundreds, while module objects pile up with every edit. Every
+ * field is length-prefixed, so ("ab","c") and ("a","bc") cannot meet. */
+typedef struct { uint64_t a, b; } Key128;
+
+static uint64_t fmix64(uint64_t x) {
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static void key_init(Key128 *k) {
+    k->a = 1469598103934665603ULL;
+    k->b = 0x9e3779b97f4a7c15ULL;
+}
+
+static uint64_t key_word(uint64_t w) {
+    w *= 0x87c37b91114253d5ULL;
+    w = (w << 31) | (w >> 33);
+    return w * 0x4cf5ad432745937fULL;
+}
+
+static void key_add(Key128 *k, const void *data, size_t n) {
+    const unsigned char *p = data;
+    uint64_t len = (uint64_t)n;
+    uint64_t a = k->a;
+    for (int i = 0; i < 8; i++) { a ^= (len >> (8 * i)) & 0xff; a *= 1099511628211ULL; }
+    for (size_t i = 0; i < n; i++) { a ^= p[i]; a *= 1099511628211ULL; }
+    k->a = a;
+
+    uint64_t b = k->b ^ fmix64(len + 0x632be59bd9b4e019ULL);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        b ^= key_word(w);
+        b = (b << 27) | (b >> 37);
+        b = b * 5 + 0x52dce729;
+    }
+    uint64_t t = 0;
+    for (size_t j = 0; i + j < n; j++) t |= (uint64_t)p[i + j] << (8 * j);
+    b ^= key_word(t);
+    k->b = fmix64(b);
+}
+
+static void key_add_str(Key128 *k, const char *s) { key_add(k, s, strlen(s)); }
+
 /* cached_object(), but queued: returns the object's final path at once and
-   adds a compile job when it is not in the cache yet. NULL means "no shared
-   cache", exactly as there. */
+   adds a compile job when it is not in the cache yet. */
 static const char *cached_object_queued(const char *csrc, uint64_t inputs, const char *cmd_head,
                                         const char *what, bool *compiled) {
-    const char *root = find_obj_cache_dir();
+    const char *root = obj_root();
     if (!root) return NULL;
     uint64_t h = inputs;
     h ^= fnv1a(cmd_head, strlen(cmd_head));
@@ -563,7 +694,7 @@ static const char *cached_object_queued(const char *csrc, uint64_t inputs, const
     const char *shard = arena_printf(&g_arena, "%s/%02x", root, (unsigned)(h >> 56) & 0xff);
     mkdir(shard, 0755);
     const char *obj = arena_printf(&g_arena, "%s/%016llx.o", shard, (unsigned long long)h);
-    if (file_exists(obj)) return obj;
+    if (file_exists(obj)) { obj_cache_touch(obj); return obj; }
     const char *side = arena_printf(&g_arena, "%s/%016llx.txt", shard, (unsigned long long)h);
     cjob_add(cmd_head, csrc, obj, side, what);
     if (compiled) *compiled = true;
@@ -1398,8 +1529,9 @@ static void usage(void) {
             "                   into one self-contained exe (no shipped .so)\n"
             "    --with-assets  embed the app's assets/, conf/ and storage/ dirs into\n"
             "                   the binary; without it they resolve from disk at runtime\n"
-            "    --clean        delete this file's own .vyto-cache and rebuild it; the\n"
-            "                   shared object cache is content-keyed, so it is left alone\n"
+            "    --clean        delete this file's own .vyto-cache (generated C, exe) and\n"
+            "                   rebuild; compiled objects are keyed on their exact input,\n"
+            "                   cannot be stale, and are reused from the shared cache\n"
             "    --freestanding no libc: route alloc/print/abort through vt_host_* hooks\n"
             "                   the embedder supplies; output is lib<name>.a, not an exe\n"
             "    --shared       build lib<name>.so (<name>.dll on Windows) instead of an exe:\n"
@@ -1612,11 +1744,12 @@ int main(int argc, char **argv) {
     const char *cache_root = arena_printf(&g_arena, "%s/.vyto-cache", dir_of(input));
     mkdir(cache_root, 0755);
     const char *cache = arena_printf(&g_arena, "%s/%s", cache_root, stem_of(input));
-    /* --clean: discard this input's cache and build from scratch. The escape
-       hatch for a cache that is serving a stale object — see the incremental
-       rules further down, which decide per module from the *generated* C, not
-       from .vt mtimes. Scoped to this one entry file's cache, so it can't touch
-       a sibling program's build, let alone a sibling project's. */
+    /* --clean: discard this input's cache — the generated C, the link stamp and
+       the exe — and build again. It no longer recompiles anything: every object
+       is keyed on the exact bytes and command it was compiled from (see "Vyto
+       modules" below), so there is no stale object for it to flush. Scoped to
+       this one entry file's cache, so it can't touch a sibling program's build,
+       let alone a sibling project's. */
     if (clean) {
         char *rm = arena_printf(&g_arena, "rm -rf %s", cache);
         if (run_cmd(rm, verbose) != 0) fatal("cannot clear cache %s", cache);
@@ -1625,6 +1758,10 @@ int main(int argc, char **argv) {
     if (target) {
         cache = arena_printf(&g_arena, "%s/%s", cache, target);
         mkdir(cache, 0755);
+    }
+    if (!find_obj_cache_dir()) {
+        g_local_obj_root = arena_printf(&g_arena, "%s/obj", cache);
+        if (mkdir_p(g_local_obj_root) != 0) fatal("cannot create %s", g_local_obj_root);
     }
 
     const char *rtdir = find_runtime_dir();
@@ -1744,28 +1881,7 @@ int main(int argc, char **argv) {
     const char *rt_cmd = arena_printf(&g_arena, "%s %s%s -w", cc, opt, fsflags);
     const char *rt_o = cached_object(rt_c, dir_digest(rtdir, NULL), rt_cmd,
                                      "the runtime", verbose, &relink);
-    if (!rt_o) {
-        /* No shared cache (or it failed): fall back to a local object, keyed the
-           way it always was. cc is sanitized because --cc may contain spaces. */
-        rt_o = arena_printf(&g_arena, "%s/vyto_rt_%s%s%s.o", cache, sanitize(cc),
-                            release ? "_rel" : "", prof);
-        static const char *rt_amalg[] = {"vyto_rt_num.c", "vyto_rt_str.c",
-                                         "vyto_rt_arr.c", "vyto_rt_map.c", "vyto_vfs.c",
-                                         "vyto_rt_objstats.c"};
-        long rt_newest = file_mtime(rt_c);
-        long rt_h_mt = file_mtime(arena_printf(&g_arena, "%s/vyto_rt.h", rtdir));
-        if (rt_h_mt > rt_newest) rt_newest = rt_h_mt;
-        for (size_t i = 0; i < sizeof rt_amalg / sizeof *rt_amalg; i++) {
-            long t = file_mtime(arena_printf(&g_arena, "%s/%s", rtdir, rt_amalg[i]));
-            if (t > rt_newest) rt_newest = t;
-        }
-        if (!file_exists(rt_o) || rt_newest > file_mtime(rt_o)) {
-            char *c = arena_printf(&g_arena, "%s %s%s -w -c -o %s %s", cc, opt, fsflags,
-                                   rt_o, rt_c);
-            if (run_cmd(c, verbose) != 0) fatal("runtime compilation failed");
-            relink = true;
-        }
-    }
+    if (!rt_o) fatal("no object cache to compile the runtime into");
     sb_printf(&objs, " %s", rt_o);
 
     /* ---- native packages: bundled C sources and prebuilt shared libraries ---- */
@@ -1792,13 +1908,10 @@ int main(int argc, char **argv) {
            the source-dir digests below so each source dir can be keyed on its
            own tree plus these, and nothing more. */
         uint64_t shared_digest = 1469598103934665603ULL;
-        long shared_newest = -1;
         /* Re-provisioning native/<triple>/include has to invalidate the objects
            too, or a header swap is served from a stale .o. */
         {
             const char *ip = arena_printf(&g_arena, "%s/native/%s/include", mdir, triple);
-            long t = file_mtime(ip);
-            if (t > shared_newest) shared_newest = t;
             shared_digest ^= dir_digest(ip, NULL);
             shared_digest *= 1099511628211ULL;
         }
@@ -1810,8 +1923,6 @@ int main(int argc, char **argv) {
         static const char *const shim_headers[] = { "vyto_win.h", "vyto_win_pump.h" };
         for (size_t hi = 0; hi < sizeof shim_headers / sizeof shim_headers[0]; hi++) {
             const char *wh = arena_printf(&g_arena, "%s/%s", rtdir, shim_headers[hi]);
-            long t = file_mtime(wh);
-            if (t > shared_newest) shared_newest = t;
             size_t wlen = 0;
             char *wsrc = read_file(wh, &wlen);
             if (wsrc) {
@@ -1855,18 +1966,6 @@ int main(int argc, char **argv) {
             uint64_t digest = dir_digest(sdir, &uses);
             digest ^= shared_digest;
             digest *= 1099511628211ULL;
-            /* The local fallback (no shared cache) takes the newest mtime. */
-            long newest = shared_newest;
-            DIR *ndp = opendir(sdir);
-            if (ndp) {
-                struct dirent *de;
-                while ((de = readdir(ndp))) {
-                    if (de->d_name[0] == '.') continue;
-                    long t = file_mtime(arena_printf(&g_arena, "%s/%s", sdir, de->d_name));
-                    if (t > newest) newest = t;
-                }
-                closedir(ndp);
-            }
             /* Bake the resolved stdlib dir into native shims so vyto_lib_dir()
                can return it at runtime (used to locate vendored assets like
                fonts). Single-quoted so the shell keeps the inner quotes and the
@@ -1926,18 +2025,7 @@ int main(int argc, char **argv) {
                 const char *label = arena_printf(&g_arena, "native source of package '%s'",
                                                  m->name);
                 const char *obj = cached_object_queued(csrc, digest, cmd, label, &relink);
-                if (!obj) {
-                    /* No shared cache: keep the object beside the program. The
-                       per-triple pass gets its own infix so a.c in both dirs
-                       cannot overwrite one another. */
-                    obj = arena_printf(&g_arena, "%s/native_%s_%s%s%s%s.o", cache, m->name,
-                                       pass ? "t_" : "", stem_of(de->d_name),
-                                       release ? "_rel" : "", prof);
-                    if (!file_exists(obj) || newest > file_mtime(obj)) {
-                        cjob_add(cmd, csrc, obj, NULL, label);
-                        relink = true;
-                    }
-                }
+                if (!obj) fatal("no object cache to compile %s into", label);
                 sb_printf(&objs, " %s", obj);
             }
             closedir(dp);
@@ -2035,54 +2123,199 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* every queued package shim compiles here, VYTO_JOBS at a time */
-    run_compile_jobs(verbose);
-
-    for (Module *m = g_modules; m; m = m->next) {
+    /* ---- Vyto modules: emitted C, compiled into the content-addressed cache ----
+     *
+     * A module object is named by a 128-bit key over everything the compiler
+     * will read for it, and nothing else:
+     *   - the compile command, minus the paths that only say where its inputs
+     *     sit (the -I of this program's cache dir, -o, the source path),
+     *   - the object-name suffix (osuf: release, sanitizer, profile),
+     *   - the whole runtime directory's digest (vyto_rt.h and what it includes),
+     *   - the emitted .c bytes,
+     *   - every mod_*.h the .c reaches through #include, transitively, by name
+     *     and by content — found by reading the emitted text itself, so the key
+     *     follows what the preprocessor sees rather than what the emitter is
+     *     believed to emit.
+     *
+     * Identical bytes in therefore means an identical object out, which is what
+     * lets one program reuse another's: before this, each entry file compiled
+     * its own copy of every module it imported (measured: 6,942 module objects
+     * across the tree's caches, 646 distinct), because a generic instantiated
+     * by the program lands in the declaring module's C. That case needs no
+     * special handling here — a module whose C differs gets a different key.
+     *
+     * It also replaces the mtime rules that decided when to recompile, which
+     * served stale objects in practice: mtimes have one-second resolution, an
+     * interrupted build could leave a fresh .c beside an old .o with equal
+     * stamps, and the command line (--cc, -fwrapv) was never an input at all.
+     *
+     * Not in the key: the identity of the C compiler binary behind `cc`. An
+     * upgraded gcc reuses objects built by the old one, as the shim objects
+     * always have; objects from two gcc versions link together fine. */
+    int nmods = 0;
+    for (Module *m = g_modules; m; m = m->next) nmods++;
+    typedef struct {
+        Module *m;
         SBuf h, c;
-        sb_init(&h);
-        sb_init(&c);
-        emit_module(m, m == entry, !release,
-                    freestanding ? ENTRY_FREESTANDING : shared ? ENTRY_SHARED : ENTRY_EXE,
-                    &h, &c);
-        const char *hpath = arena_printf(&g_arena, "%s/mod_%s.h", cache, m->name);
-        const char *cpath = arena_printf(&g_arena, "%s/mod_%s.c", cache, m->name);
-        bool hchanged = false, cchanged = false;
-        if (!write_if_changed(hpath, h.data, h.len, &hchanged) ||
-            !write_if_changed(cpath, c.data, c.len, &cchanged))
-            fatal("cannot write %s", cpath);
-        sb_free(&h);
-        sb_free(&c);
-        const char *opath = arena_printf(&g_arena, "%s/mod_%s%s.o", cache, m->name, osuf);
-        /* headers are cheap to over-invalidate: recompile when any header changed */
-        m->src_hash = hchanged || cchanged; /* reuse field as "dirty" for this build */
-        sb_printf(&objs, " %s", opath);
-        (void)opath;
-    }
-    /* if any header changed, all modules recompile (imports are rare and builds are fast) */
-    bool any_h_changed = false;
-    for (Module *m = g_modules; m; m = m->next)
-        if (m->src_hash) any_h_changed = true;
-
-    /* newest header on disk: an interrupted previous build may have left
-       fresh .c/.h files with stale .o files and no "changed" flag this run */
-    long latest_h = file_mtime(arena_printf(&g_arena, "%s/vyto_rt.h", rtdir));
-    for (Module *m = g_modules; m; m = m->next) {
-        long t = file_mtime(arena_printf(&g_arena, "%s/mod_%s.h", cache, m->name));
-        if (t > latest_h) latest_h = t;
-    }
-
-    for (Module *m = g_modules; m; m = m->next) {
-        const char *cpath = arena_printf(&g_arena, "%s/mod_%s.c", cache, m->name);
-        const char *opath = arena_printf(&g_arena, "%s/mod_%s%s.o", cache, m->name, osuf);
-        if (m->src_hash || any_h_changed || !file_exists(opath) ||
-            file_mtime(cpath) > file_mtime(opath) || latest_h > file_mtime(opath)) {
-            char *cmdline = arena_printf(&g_arena, "%s %s%s%s -w -I%s -I%s -c -o %s %s", cc, opt,
-                                         san, fsflags, rtdir, cache, opath, cpath);
-            if (run_cmd(cmdline, verbose) != 0) fatal("C compilation of module '%s' failed", m->name);
-            relink = true;
+        Key128 hkey;     /* digest of this module's header text */
+        int *hinc, nhinc;  /* modules its header includes (indices; -1: unknown) */
+        int *cinc, ncinc;  /* modules its .c includes */
+        bool seen;       /* include-closure walk */
+    } ModOut;
+    ModOut *mods = calloc((size_t)(nmods ? nmods : 1), sizeof *mods);
+    if (!mods) fatal("out of memory");
+    {
+        int i = 0;
+        for (Module *m = g_modules; m; m = m->next, i++) {
+            ModOut *o = &mods[i];
+            o->m = m;
+            sb_init(&o->h);
+            sb_init(&o->c);
+            emit_module(m, m == entry, !release,
+                        freestanding ? ENTRY_FREESTANDING : shared ? ENTRY_SHARED : ENTRY_EXE,
+                        &o->h, &o->c);
+            const char *hpath = arena_printf(&g_arena, "%s/mod_%s.h", cache, m->name);
+            const char *cpath = arena_printf(&g_arena, "%s/mod_%s.c", cache, m->name);
+            bool ch = false;
+            if (!write_if_changed(hpath, o->h.data ? o->h.data : "", o->h.len, &ch) ||
+                !write_if_changed(cpath, o->c.data ? o->c.data : "", o->c.len, &ch))
+                fatal("cannot write %s", cpath);
+            key_init(&o->hkey);
+            key_add(&o->hkey, o->h.data ? o->h.data : "", o->h.len);
+            /* The object this module had under the old mtime scheme. Removing
+               it reclaims the space of caches built before the switch (the UI
+               tests' alone held ~1 GB); one failed unlink when it is gone. */
+            unlink(arena_printf(&g_arena, "%s/mod_%s%s.o", cache, m->name, osuf));
         }
     }
+
+    /* Each text's #include "mod_X.h" lines, as module indices. Every such line
+       the emitter writes has exactly this shape; reading the emitted text
+       rather than the import list keeps the key on what the preprocessor sees.
+       Parsed once per text so the closure walk below is index-only. */
+    int mod_stack_cap = 0;
+    for (int i = 0; i < nmods; i++) {
+        for (int pass = 0; pass < 2; pass++) {
+            const char *text = pass ? mods[i].c.data : mods[i].h.data;
+            int **out = pass ? &mods[i].cinc : &mods[i].hinc;
+            int *nout = pass ? &mods[i].ncinc : &mods[i].nhinc;
+            *out = NULL;
+            *nout = 0;
+            int cap = 0;
+            if (!text) continue;
+            for (const char *p = strstr(text, "#include \"mod_"); p;
+                 p = strstr(p + 1, "#include \"mod_")) {
+                const char *nb = p + strlen("#include \"mod_");
+                const char *ne = strstr(nb, ".h\"");
+                if (!ne) break;
+                size_t nlen = (size_t)(ne - nb);
+                int hit = -1;
+                for (int j = 0; j < nmods; j++)
+                    if (strlen(mods[j].m->name) == nlen &&
+                        strncmp(mods[j].m->name, nb, nlen) == 0) { hit = j; break; }
+                if (*nout == cap) {
+                    cap = cap ? cap * 2 : 16;
+                    *out = realloc(*out, sizeof **out * (size_t)cap);
+                    if (!*out) fatal("out of memory");
+                }
+                (*out)[(*nout)++] = hit;
+            }
+            mod_stack_cap += *nout;
+        }
+    }
+    mod_stack_cap += 1;
+    int *mod_stack = malloc(sizeof *mod_stack * (size_t)mod_stack_cap);
+    if (!mod_stack) fatal("out of memory");
+
+    const char *mroot = obj_root();
+    if (!mroot) fatal("no object cache to compile modules into");
+    const char *mod_key_cmd = arena_printf(&g_arena, "%s %s%s%s -w -I%s", cc, opt, san, fsflags,
+                                           rtdir);
+    const char *mod_cmd_head = arena_printf(&g_arena, "%s -I%s", mod_key_cmd, cache);
+    uint64_t rt_digest = dir_digest(rtdir, NULL);
+
+    /* Queue the biggest first: the pool then ends on small jobs instead of
+       waiting out one large module started last. */
+    int *order = malloc(sizeof *order * (size_t)(nmods ? nmods : 1));
+    if (!order) fatal("out of memory");
+    for (int i = 0; i < nmods; i++) order[i] = i;
+    for (int i = 1; i < nmods; i++) {
+        int k = order[i], j = i - 1;
+        while (j >= 0 && mods[order[j]].c.len < mods[k].c.len) { order[j + 1] = order[j]; j--; }
+        order[j + 1] = k;
+    }
+    const char **mobj = calloc((size_t)(nmods ? nmods : 1), sizeof *mobj);
+    if (!mobj) fatal("out of memory");
+
+    for (int oi = 0; oi < nmods; oi++) {
+        int i = order[oi];
+        ModOut *o = &mods[i];
+        Key128 k;
+        key_init(&k);
+        key_add_str(&k, "vyto module object 1");
+        key_add_str(&k, mod_key_cmd);
+        key_add_str(&k, osuf);
+        key_add(&k, &rt_digest, sizeof rt_digest);
+        key_add(&k, o->c.data ? o->c.data : "", o->c.len);
+
+        /* Transitive #include "mod_X.h" closure, in first-seen order, over
+           the include lists parsed once above. */
+        for (int j = 0; j < nmods; j++) mods[j].seen = false;
+        int *stack = mod_stack;
+        int sp = 0;
+        for (int x = o->ncinc - 1; x >= 0; x--) stack[sp++] = o->cinc[x];
+        while (sp > 0) {
+            int hit = stack[--sp];
+            if (hit < 0) {
+                /* Not one of this program's modules: the compile is about to
+                   fail on it anyway. Keyed so it is not silently ignored. */
+                key_add_str(&k, "?unknown include");
+                continue;
+            }
+            if (mods[hit].seen) continue;
+            mods[hit].seen = true;
+            key_add_str(&k, mods[hit].m->name);
+            key_add(&k, &mods[hit].hkey, sizeof mods[hit].hkey);
+            for (int x = mods[hit].nhinc - 1; x >= 0; x--) {
+                if (sp >= mod_stack_cap) fatal("module include graph too large");
+                stack[sp++] = mods[hit].hinc[x];
+            }
+        }
+
+        const char *shard = arena_printf(&g_arena, "%s/%02x", mroot, (unsigned)(k.a >> 56) & 0xff);
+        mkdir(shard, 0755);
+        const char *base = arena_printf(&g_arena, "%s/%016llx%016llx", shard,
+                                        (unsigned long long)k.a, (unsigned long long)k.b);
+        const char *obj = arena_printf(&g_arena, "%s.o", base);
+        mobj[i] = obj;
+        if (file_exists(obj)) {
+            obj_cache_touch(obj);
+            continue;
+        }
+        const char *cpath = arena_printf(&g_arena, "%s/mod_%s.c", cache, o->m->name);
+        cjob_add(mod_cmd_head, cpath, obj, arena_printf(&g_arena, "%s.txt", base),
+                 arena_printf(&g_arena, "module '%s'", o->m->name));
+        relink = true;
+    }
+    /* Link order stays the module list order, not the compile order. */
+    for (int i = 0; i < nmods; i++) sb_printf(&objs, " %s", mobj[i]);
+
+    /* Every queued compile — package shims and modules — runs here as one
+       pool, VYTO_JOBS at a time. Modules used to compile one after another
+       after the shims had finished: a cold build of a UI program was 41
+       serial compiles, 6.6 s. */
+    run_compile_jobs(verbose);
+    obj_cache_sweep(mroot);
+    for (int i = 0; i < nmods; i++) {
+        sb_free(&mods[i].h);
+        sb_free(&mods[i].c);
+        free(mods[i].hinc);
+        free(mods[i].cinc);
+    }
+    free(mod_stack);
+    free(mods);
+    free(order);
+    free(mobj);
 
     /* ---- --with-assets: embed the app's data dirs (assets/conf/storage) ----
        Generate a C TU of .incbin blobs that register into the runtime VFS at
