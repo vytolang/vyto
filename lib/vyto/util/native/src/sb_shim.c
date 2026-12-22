@@ -61,11 +61,44 @@ void sb_append_slice(void *h, const char *s, int64_t lo, int64_t hi) {
     sb_append(h, s + lo, hi - lo);
 }
 
+/* Decimal digits two at a time from a 200-byte table, straight into the
+   buffer: the same method and output as the runtime's vt_fmt_i64 (str(int)),
+   which no shim can call. It was snprintf("%lld"), whose format interpreter
+   was 43% of an HTTP server's response writing: every Content-Length.
+   INT64_MIN is handled by negating in unsigned. examples/133_sb_append_int.vt
+   checks it against str() over every digit count and both extremes. */
+static const char sb_digits2[201] =
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+    "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
 void sb_append_i64(void *h, long long v) {
     if (!h) return;
-    char tmp[32];
-    int n = snprintf(tmp, sizeof tmp, "%lld", v);
-    if (n > 0) sb_append(h, tmp, n);
+    StrBuf *b = (StrBuf *)h;
+    char tmp[20];
+    char *p = tmp + sizeof tmp;
+    unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
+    while (u >= 100) {
+        unsigned d = (unsigned)(u % 100) * 2;
+        u /= 100;
+        *--p = sb_digits2[d + 1];
+        *--p = sb_digits2[d];
+    }
+    if (u >= 10) {
+        unsigned d = (unsigned)u * 2;
+        *--p = sb_digits2[d + 1];
+        *--p = sb_digits2[d];
+    } else {
+        *--p = (char)('0' + u);
+    }
+    size_t k = (size_t)(tmp + sizeof tmp - p);
+    size_t n = k + (v < 0 ? 1 : 0);
+    if (!sb_ensure(b, n)) return;
+    char *w = b->buf + b->len;
+    if (v < 0) *w++ = '-';
+    memcpy(w, p, k);
+    b->len += n;
+    b->buf[b->len] = 0;
 }
 
 void sb_append_f64(void *h, double v) {
