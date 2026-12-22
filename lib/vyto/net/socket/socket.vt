@@ -42,6 +42,7 @@ extern "C" {
     // non-blocking (async)
     fn vsock_set_nonblocking(fd: i32, on: i32): i32;
     fn vsock_try_recv(fd: i32, buf: cstring, cap: i64): i64;
+    fn vsock_try_recv_at(fd: i32, buf: cstring, off: i64, cap: i64): i64;
     fn vsock_try_send(fd: i32, buf: cstring, n: i64): i64;
     fn vsock_try_send_at(fd: i32, buf: cstring, off: i64, n: i64): i64;
     fn vsock_try_accept(fd: i32): i32;
@@ -204,6 +205,20 @@ export class Socket {
         let r = vsock_try_recv(this.fd, buf as cstring, n as i64) as int;
         if (r > 0) { return new RecvResult(r, take(buf, r)); }
         return new RecvResult(r, bytes(0));
+    }
+    // Non-blocking read of up to `n` bytes into `buf`, starting at `off`: no
+    // allocation and no copy, so a reader keeps one buffer and appends to it.
+    // Returns tryRecv's status: >0 bytes read, 0 peer closed, -1 would-block,
+    // -2 error. The range is clamped to the buffer, so a miscomputed one reads
+    // less, never past the end; a range with no room at all is -2, never 0,
+    // which would read as the peer closing.
+    fn tryRecvInto(buf: byte[], off: int, n: int): int {
+        this.ensure();
+        if (off < 0 || off >= buf.len) { return -2; }
+        let m = n;
+        if (m > buf.len - off) { m = buf.len - off; }
+        if (m <= 0) { return -2; }
+        return vsock_try_recv_at(this.fd, buf as cstring, off as i64, m as i64) as int;
     }
     // Non-blocking write. Returns bytes sent (>=0), -1 would-block, -2 error.
     fn trySend(data: byte[]): int {

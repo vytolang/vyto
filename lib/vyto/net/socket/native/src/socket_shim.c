@@ -458,6 +458,15 @@ int64_t vsock_try_recv(int fd, char *buf, int64_t cap) {
     return vs_would_block(vs_lasterr()) ? -1 : -2;
 }
 
+/* The same, into a caller-owned buffer at an offset: a reader appends to its
+   own buffer with no allocation and no copy. The Vyto side clamps off and cap
+   to the buffer before calling. */
+int64_t vsock_try_recv_at(int fd, char *buf, int64_t off, int64_t cap) {
+    long r = (long)recv(VS_FD(fd), buf + off, (vs_iolen_t)cap, 0);
+    if (r >= 0) return r;
+    return vs_would_block(vs_lasterr()) ? -1 : -2;
+}
+
 /* >=0 = bytes sent, -1 = would-block, -2 = error. */
 /* Send from an offset into a caller-owned buffer. Lets a writer resume a
    partial send without slicing or copying the remainder — the buffer is

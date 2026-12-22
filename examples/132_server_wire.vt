@@ -1,0 +1,150 @@
+// vyto/net/server — what goes on the wire, checked on both of the server's
+// paths: the blocking one (serveOnce, one connection at a time) and the
+// reactor (start + step, the one production traffic takes). The same raw
+// requests are sent to each, pipelined on one connection, and the replies are
+// read back byte for byte.
+//
+// Covered: the Connection header (an HTTP/1.1 connection is persistent unless
+// it says otherwise, so only an HTTP/1.0 client that asked is told
+// keep-alive), route matching and params (trailing and doubled slashes, a
+// param route that matched under another verb leaves nothing behind, an
+// unnamed param), 404 / 405 / HEAD, a body holding a NUL byte, and a header
+// value holding one (not set).
+import { server, Server, ServerRequest, ServerResponse } from "vyto/net/server";
+import { socket_connect, Socket } from "vyto/net/socket";
+import { StringBuilder, index_of_from } from "vyto/util/text";
+
+fn routes(s: Server) {
+    s.get("/ok", (req, res) => { res.text(200, "ok"); });
+    s.get("/users/:id", (req, res) => { res.text(200, "id=" + req.param("id") + " x=" + req.param("x")); });
+    s.post("/users/:x", (req, res) => { res.text(200, "posted x=" + req.param("x")); });
+    s.get("/u/:", (req, res) => { res.text(200, "unnamed=" + req.param("")); });
+    s.get("/a/:p/b/:q", (req, res) => { res.text(200, "p=" + req.param("p") + " q=" + req.param("q")); });
+    s.get("/nul", (req, res) => { res.text(200, "a\0b"); });
+    s.get("/nulhdr", (req, res) => { res.header("X-Nul", "a\0b").header("X-Fine", "yes").text(200, "h"); });
+    s.log.timestamps(false);
+}
+
+// Requests pipelined on one connection; the last one closes it. Index 7 is
+// the HEAD, whose reply has a length and no body.
+fn batch11(): string {
+    return "GET /ok HTTP/1.1\r\nHost: x\r\n\r\n"
+        + "GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n"
+        + "GET /users/42/ HTTP/1.1\r\nHost: x\r\n\r\n"
+        + "GET /users HTTP/1.1\r\nHost: x\r\n\r\n"
+        + "GET //users/42 HTTP/1.1\r\nHost: x\r\n\r\n"
+        + "DELETE /users/42 HTTP/1.1\r\nHost: x\r\n\r\n"
+        + "POST /users/7 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+        + "HEAD /users/42 HTTP/1.1\r\nHost: x\r\n\r\n"
+        + "GET /u/zz HTTP/1.1\r\nHost: x\r\n\r\n"
+        + "GET /a/1/b/2 HTTP/1.1\r\nHost: x\r\n\r\n"
+        + "GET /a/1/c/2 HTTP/1.1\r\nHost: x\r\n\r\n"
+        + "GET /nul HTTP/1.1\r\nHost: x\r\n\r\n"
+        + "GET /nulhdr HTTP/1.1\r\nHost: x\r\n\r\n"
+        + "GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+}
+const HEAD_AT: int = 7;
+
+// Two HTTP/1.0 requests: the first asks to keep the connection, the second
+// does not (1.0 closes by default).
+fn batch10(): string {
+    return "GET /ok HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+        + "GET /ok HTTP/1.0\r\n\r\n";
+}
+
+// Split a stream of responses by each one's Content-Length and describe each:
+// status line, Connection header ("-" if none), its X- headers, and the body
+// with a NUL shown as <00>.
+fn describe(all: string) {
+    let pos = 0;
+    let k = 0;
+    while (pos < all.len) {
+        let end = index_of_from(all, "\r\n\r\n", pos);
+        if (end < 0) { print("  [" + str(k) + "] incomplete head"); return; }
+        let lines = all.slice(pos, end).split("\r\n");
+        let conn = "-";
+        let clen = 0;
+        let extra = "";
+        for (let ln in lines) {
+            let low = ln.to_lower();
+            if (low.starts_with("connection:")) { conn = ln.slice(11, ln.len).trim(); }
+            if (low.starts_with("content-length:")) { clen = ln.slice(15, ln.len).trim().to_int(); }
+            if (low.starts_with("x-")) { extra = extra + " | " + ln; }
+        }
+        let body_start = end + 4;
+        let blen = clen;
+        if (k == HEAD_AT) { blen = 0; }   // only the HTTP/1.1 batch gets this far
+        let body = all.slice(body_start, body_start + blen);
+        let shown = new StringBuilder(body.len + 8);
+        for (let i in 0..body.len) {
+            if (body[i] == 0) { shown.append("<00>"); } else { shown.appendByte(body[i]); }
+        }
+        print("  [" + str(k) + "] " + lines[0] + " | Connection: " + conn + " | length "
+              + str(clen) + " | body '" + shown.toString() + "'" + extra);
+        pos = body_start + blen;
+        k += 1;
+    }
+}
+
+// Read until the server closes. Chunks are joined as strings, which keep
+// every byte; a StringBuilder's toString() would stop at the NUL.
+fn read_all(c: Socket): string {
+    let all = "";
+    while (true) {
+        let b = c.recv(65536);
+        if (b.len == 0) { break; }
+        all = all + strbytes(b, b.len);
+    }
+    return all;
+}
+
+// The blocking path: send everything, let serveOnce serve the connection to
+// its close, then read the replies.
+fn blocking(reqs: string) {
+    let s = server(0);
+    routes(s);
+    let port = s.bind();
+    let c = socket_connect("127.0.0.1", port);
+    c.setTimeoutMs(5000);
+    c.sendText(reqs);
+    s.serveOnce();
+    describe(read_all(c));
+    c.close();
+}
+
+// The reactor: the client socket does not block, and the server is stepped
+// until the reply stream ends.
+fn reactor(reqs: string) {
+    let s = server(0).bindHost("127.0.0.1");
+    routes(s);
+    if (!s.start()) { print("  start failed"); return; }
+    let c = socket_connect("127.0.0.1", s.port);
+    c.setNonBlocking(true);
+    c.sendText(reqs);
+    let all = "";
+    let done = false;
+    let turn = 0;
+    while (!done && turn < 5000) {
+        s.step(1);
+        let r = c.tryRecv(65536);
+        if (r.status > 0) { all = all + strbytes(r.data, r.data.len); }
+        else if (r.eof()) { done = true; }
+        turn += 1;
+    }
+    if (!done) { print("  (the server never closed the connection)"); }
+    describe(all);
+    c.close();
+    s.stop();
+    while (s.step(0) >= 0) { }
+}
+
+fn main() {
+    print("-- blocking path, HTTP/1.1");
+    blocking(batch11());
+    print("-- blocking path, HTTP/1.0");
+    blocking(batch10());
+    print("-- reactor, HTTP/1.1");
+    reactor(batch11());
+    print("-- reactor, HTTP/1.0");
+    reactor(batch10());
+}

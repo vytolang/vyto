@@ -430,8 +430,10 @@ fn needs_normalising(raw: byte[], off: int, len: int): bool {
 
 fn slice_str(raw: byte[], off: int, len: int): string {
     if (len <= 0 || off < 0 || off + len > raw.len) { return ""; }
-    let part = raw.slice(off, off + len);
-    return strbytes(part, len);
+    // Straight from the buffer: one string. Through raw.slice() it was an
+    // array, its data and then the string, for every method, path and header
+    // value a handler read.
+    return strbytes(raw, off, off + len);
 }
 
 // Parse a non-negative decimal. -1 on empty, non-digit, or overflow past cap.
@@ -1223,9 +1225,12 @@ export class ServerResponse {
     // everywhere a body source is selected.
     body_src: BodySource;
 
-    fn init() {
+    // `hdrs` is a buffer to write the headers into, cleared here, or null for
+    // one of its own. The reactor passes one it reuses for every response.
+    fn init(hdrs: StringBuilder = null) {
         this.status = 200;
-        this.hdrs = new StringBuilder(256);
+        if (hdrs == null) { this.hdrs = new StringBuilder(256); }
+        else { hdrs.clear(); this.hdrs = hdrs; }
         this.body_str = "";
         this.sent = false;
         this.keep_alive = true;
@@ -1314,7 +1319,9 @@ export class ServerResponse {
     // cannot be written by accident.
     fn header(name: string, value: string): ServerResponse {
         for (let i in 0..value.len) {
-            if (value[i] == CHAR_CR || value[i] == CHAR_LF) { return this; }   // carriage return newline
+            // CR or LF would split the header (response splitting); a NUL is
+            // invalid in a field value. A header holding one is not set.
+            if (value[i] == CHAR_CR || value[i] == CHAR_LF || value[i] == 0) { return this; }
         }
         // RFC 7231 makes Date mandatory and the server emits it from a cache.
         // Noting an explicit one here keeps a handler that sets its own from
@@ -1384,28 +1391,63 @@ fn status_text(code: int): string {
 class Route {
     method: string;
     segs: string[];       // pattern split on "/", ":name" marks a param
+    is_param: bool[];     // per segment: a param (":name") rather than a literal
+    pnames: string[];     // per segment: the param's name ("" for a literal)
     handler: fn(ServerRequest, ServerResponse);
 
     fn init(method: string, pattern: string, handler: fn(ServerRequest, ServerResponse)) {
         this.method = method;
         this.segs = pattern.split("/");
+        this.is_param = [];
+        this.pnames = [];
+        for (let sg in this.segs) {
+            let param = sg.len > 0 && sg[0] == CHAR_COLON;   // ':' — a param
+            this.is_param.push(param);
+            if (param) { this.pnames.push(sg.slice(1, sg.len)); } else { this.pnames.push(""); }
+        }
         this.handler = handler;
     }
 
-    // Match `path` against the pattern, filling req's params on success.
-    fn match_(path: string, req: ServerRequest): bool {
-        let ps = path.split("/");
-        if (ps.len != this.segs.len) { return false; }
-        for (let i in 0..this.segs.len) {
-            let s = this.segs[i];
-            if (s.len > 0 && s[0] == CHAR_COLON) {          // ':' — a param
-                req.param_names.push(s.slice(1, s.len));
-                req.param_vals.push(ps[i]);
-                continue;
+    // Does `path` match the pattern? Walks the path's "/"-separated segments in
+    // place, comparing each literal with byte_comp, and allocates nothing: the
+    // dispatcher asks every route in turn, so this runs several times per
+    // request. It split the path into an array of strings per route once.
+    // Segments are what "/".split gives: "/a/" is "", "a", "".
+    fn matches(path: string): bool {
+        let n = path.len;
+        let start = 0;
+        let i = 0;
+        while (true) {
+            if (i >= this.segs.len) { return false; }
+            let end = start;
+            while (end < n && path[end] != CHAR_SLASH) { end += 1; }
+            if (!this.is_param[i]) {
+                let sg = this.segs[i];
+                if (end - start != sg.len || byte_comp(sg, 0, sg.len, path, start, end) != 0) { return false; }
             }
-            if (s != ps[i]) { return false; }
+            i += 1;
+            if (end >= n) { break; }
+            start = end + 1;
         }
-        return true;
+        return i == this.segs.len;
+    }
+
+    // Fill req's params from a path that matches(). Only the route that is
+    // actually served pays for the strings.
+    fn fill(path: string, req: ServerRequest) {
+        let n = path.len;
+        let start = 0;
+        let i = 0;
+        while (i < this.segs.len) {
+            let end = start;
+            while (end < n && path[end] != CHAR_SLASH) { end += 1; }
+            if (this.is_param[i]) {
+                req.param_names.push(this.pnames[i]);
+                req.param_vals.push(path.slice(start, end));
+            }
+            i += 1;
+            start = end + 1;
+        }
     }
 }
 
@@ -1492,6 +1534,18 @@ export class Server {
     date_cache: string;
     date_sec: int;
 
+    // The reactor's responses write their headers here, one at a time, rather
+    // than each into a StringBuilder of its own: that was a C allocation and a
+    // free per request. A response is finished (written into its connection's
+    // output) before the next one starts, so one buffer serves them all.
+    hdr_buf: StringBuilder;
+
+    // Pieces of every response head, built once rather than appended a piece
+    // at a time on every request: the status line per code (index = code,
+    // "" until first used) and the Date line, refreshed with date_cache.
+    status_lines: string[];
+    date_line: string;
+
     // ---- seams ------------------------------------------------------------
     //
     // The whole extension surface, and deliberately small. Core ships the hook
@@ -1567,6 +1621,10 @@ export class Server {
         this.backlog = 4096;
         this.date_cache = "";
         this.date_sec = -1;
+        this.hdr_buf = new StringBuilder(256);
+        this.status_lines = [];
+        for (let _i in 0..600) { this.status_lines.push(""); }
+        this.date_line = "";
         this.handler = null;
         this.not_found = null;
         this.error_page = null;
@@ -1595,8 +1653,22 @@ export class Server {
             // %Z would emit whatever the process timezone is called.
             this.date_cache = date_format(date_from_unix(now as i64),
                                           "%a, %d %b %Y %H:%M:%S GMT");
+            this.date_line = "Date: " + this.date_cache + "\r\n";
         }
         return this.date_cache;
+    }
+
+    // "HTTP/1.1 404 Not Found\r\n", built once per code.
+    fn status_line(code: int): string {
+        if (code < 100 || code >= this.status_lines.len) {
+            return "HTTP/1.1 " + str(code) + " " + status_text(code) + "\r\n";
+        }
+        let line = this.status_lines[code];
+        if (line == "") {
+            line = "HTTP/1.1 " + str(code) + " " + status_text(code) + "\r\n";
+            this.status_lines[code] = line;
+        }
+        return line;
     }
 
     // Hand routing to a framework above. Every request goes to `h`; .get()/
@@ -1635,7 +1707,9 @@ export class Server {
     // configured default, and never a scan of the handler's headers.
     fn withHeader(name: string, value: string): Server {
         for (let i in 0..value.len) {
-            if (value[i] == CHAR_CR || value[i] == CHAR_LF) { return this; }   // carriage return newline
+            // CR or LF would split the header (response splitting); a NUL is
+            // invalid in a field value. A header holding one is not set.
+            if (value[i] == CHAR_CR || value[i] == CHAR_LF || value[i] == 0) { return this; }
         }
         this.dflt_names.push(name);
         this.dflt_values.push(value);
@@ -2018,31 +2092,27 @@ export class Server {
         let is_head = m == "HEAD";
         if (is_head) { res.body_allowed = false; }
 
+        // Params are filled only for the route that is served, so a route
+        // that matched the path under another verb leaves none behind.
         let path_seen = false;
         for (let r in this.routes) {
-            // Params accumulate across failed matches otherwise.
-            req.param_names = [];
-            req.param_vals = [];
-            if (!r.match_(p, req)) { continue; }
+            if (!r.matches(p)) { continue; }
             path_seen = true;
             if (r.method != m) { continue; }
+            r.fill(p, req);
             r.handler(req, res);
             res.sent = true;
             return;
         }
         if (is_head) {
             for (let r in this.routes) {
-                req.param_names = [];
-                req.param_vals = [];
-                if (!r.match_(p, req)) { continue; }
-                if (r.method != "GET") { continue; }
+                if (r.method != "GET" || !r.matches(p)) { continue; }
+                r.fill(p, req);
                 r.handler(req, res);
                 res.sent = true;
                 return;
             }
         }
-        req.param_names = [];
-        req.param_vals = [];
         // A path that exists under a different verb is 405, not 404 — the
         // distinction matters to any client that probes. The status is set
         // before the hook so a custom page can read and keep it.
@@ -2068,10 +2138,12 @@ export class Server {
         return res.status != 204 && res.status != 304;
     }
 
-    fn write_response(out: StringBuilder, res: ServerResponse, keep: bool) {
-        out.append("HTTP/1.1 ").appendInt(res.status).append(" ")
-           .append(status_text(res.status)).append("\r\n");
-        out.append(res.hdrs.toString());
+    // `minor` is the request's HTTP minor version: an HTTP/1.1 connection is
+    // persistent unless it says otherwise, so only 1.0 is told keep-alive.
+    fn write_response(out: StringBuilder, res: ServerResponse, keep: bool, minor: int) {
+        out.append(this.status_line(res.status));
+        // By pointer and length, with no string in between.
+        out.appendPtr(res.hdrs.cstr() as rawptr, res.hdrs.len());
         // Server-wide defaults, each skipped if the handler set that name.
         for (let i in 0..this.dflt_names.len) {
             let taken = false;
@@ -2084,7 +2156,8 @@ export class Server {
             }
         }
         if (!res.has_date) {
-            out.append("Date: ").append(this.httpDate()).append("\r\n");
+            let _d = this.httpDate();   // refreshes date_line on the second
+            out.append(this.date_line);
         }
 
         // 204 and 304 carry neither a body nor a Content-Length (RFC 7230
@@ -2110,9 +2183,10 @@ export class Server {
                 out.append("Content-Length: ").appendInt(blen).append("\r\n");
             }
         }
-        if (keep) { out.append("Connection: keep-alive\r\n"); }
-        else { out.append("Connection: close\r\n"); }
-        out.append("\r\n");
+        // The Connection line, if any, and the blank line that ends the head.
+        if (!keep) { out.append("Connection: close\r\n\r\n"); }
+        else if (minor == 0) { out.append("Connection: keep-alive\r\n\r\n"); }
+        else { out.append("\r\n"); }
         // Sending a body where the framing says there is none desynchronises
         // the connection: the peer reads it as the head of the next response.
         // A file body is not appended — it goes to the socket directly, after
@@ -2130,14 +2204,23 @@ export class Server {
     }
 
     // Blocking path (serveOnce / serve_conn); the reactor writes into the Conn.
-    fn send_response(c: Socket, res: ServerResponse, keep: bool) {
+    fn send_response(c: Socket, res: ServerResponse, keep: bool, minor: int) {
         // Size the buffer for whichever body source is in play, so a pointer
         // body does not force a grow on every response.
         let hint = res.body_str.len;
         if (res.body_ptr != null) { hint = res.body_ptr_len; }
         let out = new StringBuilder(hint + 256);
-        this.write_response(out, res, keep);
-        c.sendText(out.toString());
+        this.write_response(out, res, keep, minor);
+        // From the builder's own bytes: toString() stops at a NUL, which cut
+        // off any body holding one (a sendBytes body may).
+        let head = out.cstr();
+        let total = out.len();
+        let off = 0;
+        while (off < total) {
+            let w = c.trySendRaw(head, off, total - off);
+            if (w <= 0) { break; }
+            off += w;
+        }
         // The blocking path has no POLL_WRITE to resume on, so the file goes
         // out in one loop right here.
         if (res.file_fd >= 0) {
@@ -2197,7 +2280,7 @@ export class Server {
         r.status = code;
         if (this.error_page != null) { this.error_page(code, r); }
         else { r.text(code, status_text(code)); }
-        this.send_response(c, r, false);
+        this.send_response(c, r, false, 1);
     }
 
     // The blocking path's lingering close (LINGER_MS): only when input is
@@ -2310,7 +2393,7 @@ export class Server {
             this.dispatch(req, res);
 
             let keep = req.keep_alive && (served + 1 < L.max_keepalive_reqs);
-            this.send_response(c, res, keep);
+            this.send_response(c, res, keep, req.version_minor);
             served += 1;
             if (!keep) { return; }
 
@@ -2604,7 +2687,7 @@ export class Server {
     // of the response path is how a fix lands in one and not the other.
     fn serve_request(cn: Conn, req: ServerRequest): bool {
         let L = this.limits;
-        let res = new ServerResponse();
+        let res = new ServerResponse(this.hdr_buf);
         // The clock is read only when someone is listening. Two clock_gettime
         // calls are cheap next to a 10 us request, but "cheap" is not "free" at
         // this rate, and nothing should pay for a hook it did not install.
@@ -2620,7 +2703,7 @@ export class Server {
                    && !this.draining;
 
         let out_before = cn.outBuf().len();
-        this.write_response(cn.outBuf(), res, keep);
+        this.write_response(cn.outBuf(), res, keep, req.version_minor);
         if (res.file_fd >= 0) {
             // HEAD advertises the length and sends no body, so the fd is closed
             // here rather than handed over — otherwise it leaks one descriptor
@@ -2834,9 +2917,24 @@ export class Server {
 
             let drained = true;
             if (!skip_recv) {
-                let r = cn.sock.tryRecv(RECV_CHUNK);
-                if (r.wouldBlock()) { return true; }    // nothing more right now
-                if (r.status <= 0) { return false; }    // EOF or error
+                // Read straight into the connection's buffer, after what it
+                // holds. Through tryRecv this was a fresh 4 KB buffer, a
+                // right-sized copy of it and a result object per read, then a
+                // byte-by-byte copy into cn.raw.
+                //
+                // A full buffer grows first, by the same doubling and to the
+                // same ceiling as before; one already at its ceiling with
+                // more arriving is the 413 it always was.
+                if (cn.used >= cn.raw.len) {
+                    let want = cn.used + RECV_CHUNK;
+                    if (want > cn.cap) { want = cn.cap; }
+                    if (want <= cn.used || !cn.reserve(want)) { this.refuse(cn, 413); return false; }
+                }
+                let ask = cn.raw.len - cn.used;
+                if (ask > RECV_CHUNK) { ask = RECV_CHUNK; }
+                let got = cn.sock.tryRecvInto(cn.raw, cn.used, ask);
+                if (got == -1) { return true; }    // nothing more right now
+                if (got <= 0) { return false; }    // EOF or error
 
                 // A read shorter than the request means the socket is drained.
                 // The PollSet is level-triggered (no EPOLLET in
@@ -2844,17 +2942,15 @@ export class Server {
                 // there is no need to probe until EAGAIN. That probe was a
                 // wasted syscall on every request, one of the three the
                 // request path costs.
-                drained = r.data.len < RECV_CHUNK;
+                drained = got < ask;
 
                 // A head still without its blank line is held to the head's
                 // cap, not the body's: the scan runs only past that size.
-                if (cn.used + r.data.len > cn.head_cap && find_head_end(cn.raw, cn.used) < 0) {
+                if (cn.used + got > cn.head_cap && find_head_end(cn.raw, cn.used) < 0) {
                     this.refuse(cn, 431);
                     return false;
                 }
-                if (!cn.reserve(cn.used + r.data.len)) { this.refuse(cn, 413); return false; }
-                for (let k in 0..r.data.len) { cn.raw[cn.used + k] = r.data[k]; }
-                cn.used += r.data.len;
+                cn.used += got;
                 cn.deadline = mono_ms() + L.recv_timeout_ms;
             }
             skip_recv = false;

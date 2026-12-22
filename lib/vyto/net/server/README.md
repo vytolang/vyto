@@ -87,9 +87,16 @@ res.header(k, v)      res.redirect(302, "/elsewhere")
 
 `Date` is emitted automatically on every response from a per-second cache
 (RFC 7231 requires it); a handler that sets its own wins and no duplicate is
-sent. A `header()` value containing CR or LF is dropped rather than escaped —
-that is the response-splitting defence, and it means a handler cannot introduce
-one by echoing user input.
+sent. A `header()` value containing CR, LF or a NUL byte is dropped rather
+than escaped — CR and LF are the response-splitting defence, which means a
+handler cannot introduce one by echoing user input, and a NUL is invalid in a
+header value.
+
+`Connection: close` is sent on the reply that ends a connection. An HTTP/1.1
+connection is persistent unless it says otherwise, so a reply that keeps one
+carries no `Connection` header; only an HTTP/1.0 client that asked for
+keep-alive is told `Connection: keep-alive`. `examples/132_server_wire.vt`
+checks the bytes of every reply on both the reactor and the blocking path.
 
 ## Limits
 
