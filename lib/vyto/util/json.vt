@@ -283,58 +283,82 @@ class Parser {
     // or sets this.err.
     fn raw_string(): string {
         this.pos += 1; // opening quote
-        let out = "";
-        let runStart = this.pos;
+        let start = this.pos;
+        // Find the closing quote, stepping over each escaped byte. With no
+        // escape the string *is* that slice of the input: no decoding, one
+        // allocation.
+        let end = start;
+        let escaped = false;
+        while (end < this.n) {
+            let c = this.s[end];
+            if (c == CHAR_DQUOTE) { break; }
+            if (c == CHAR_BACKSLASH) { escaped = true; end += 1; }
+            end += 1;
+        }
+        if (!escaped) {
+            if (end >= this.n) { this.pos = this.n; this.err = "unterminated string"; return ""; }
+            this.pos = end + 1;
+            return this.s.slice(start, end);
+        }
+        // Decode into one buffer. No escape decodes to more bytes than it is
+        // spelled with (\uXXXX is 6 bytes for at most 3, a surrogate pair 12
+        // for 4), so the raw length is enough; the slack covers a broken \u at
+        // the very end, which is refused before anything else is written.
+        // Building the result with `+` instead re-copied everything decoded so
+        // far at each escape: 1 MB with a \n every 12 bytes took 10 s.
+        let buf = bytes(end - start + 4);
+        let w = 0;
         while (this.pos < this.n) {
             let c = this.s[this.pos];
             if (c == CHAR_DQUOTE) { // closing quote
-                // common case: no escape seen yet, so the run *is* the whole
-                // string — return the slice directly, skipping the "" + slice
-                // concat (one alloc per key/string value).
-                if (out == "") {
-                    let r = this.s.slice(runStart, this.pos);
-                    this.pos += 1;
-                    return r;
-                }
-                out = out + this.s.slice(runStart, this.pos);
                 this.pos += 1;
-                return out;
+                return strbytes(buf, w);
             }
-            if (c == CHAR_BACKSLASH) { // backslash
-                out = out + this.s.slice(runStart, this.pos);
+            if (c != CHAR_BACKSLASH) {
+                buf[w] = c as byte;
+                w += 1;
                 this.pos += 1;
-                if (this.pos >= this.n) { this.err = "unterminated escape"; return ""; }
-                let e = this.s[this.pos];
-                if (e == CHAR_DQUOTE) { out = out + "\""; }   // "
-                else if (e == CHAR_BACKSLASH) { out = out + "\\"; }   // backslash
-                else if (e == CHAR_SLASH) { out = out + "/"; }   // /
-                else if (e == CHAR_LOWER_B) { out = out + chr(CHAR_BS); }   // b backspace
-                else if (e == CHAR_LOWER_F) { out = out + chr(CHAR_FF); }   // f form feed
-                else if (e == CHAR_LOWER_N) { out = out + chr(CHAR_LF); }   // n newline
-                else if (e == CHAR_LOWER_R) { out = out + chr(CHAR_CR); }   // r carriage return
-                else if (e == CHAR_LOWER_T) { out = out + chr(CHAR_TAB); }   // t tab
-                else if (e == CHAR_LOWER_U) { out = out + this.unicode_escape(); }   // u
-                else { this.err = "bad escape"; return ""; }
-                this.pos += 1;
-                runStart = this.pos;
-            } else {
-                this.pos += 1;
+                continue;
             }
+            this.pos += 1;
+            if (this.pos >= this.n) { this.err = "unterminated escape"; return ""; }
+            let e = this.s[this.pos];
+            let b = -1;
+            if (e == CHAR_DQUOTE) { b = CHAR_DQUOTE; }
+            else if (e == CHAR_BACKSLASH) { b = CHAR_BACKSLASH; }
+            else if (e == CHAR_SLASH) { b = CHAR_SLASH; }
+            else if (e == CHAR_LOWER_B) { b = CHAR_BS; }
+            else if (e == CHAR_LOWER_F) { b = CHAR_FF; }
+            else if (e == CHAR_LOWER_N) { b = CHAR_LF; }
+            else if (e == CHAR_LOWER_R) { b = CHAR_CR; }
+            else if (e == CHAR_LOWER_T) { b = CHAR_TAB; }
+            else if (e == CHAR_LOWER_U) {
+                w = this.unicode_escape(buf, w);
+                // The first error stands: a broken \u is reported as itself,
+                // not as whatever decoding on past it would run into.
+                if (this.err != "") { return ""; }
+            }
+            else { this.err = "bad escape"; return ""; }
+            if (b >= 0) { buf[w] = b as byte; w += 1; }
+            this.pos += 1;
         }
         this.err = "unterminated string";
         return "";
     }
 
     // At a 'u'; consume 4 hex digits (and a surrogate pair if present) and
-    // return the UTF-8 encoding. Leaves pos on the last consumed hex digit.
-    // Unpaired/stray surrogates become U+FFFD instead of invalid UTF-8.
-    fn unicode_escape(): string {
+    // write the UTF-8 encoding into buf at w, returning the new w. Leaves pos
+    // on the last consumed hex digit. Unpaired/stray surrogates become U+FFFD
+    // instead of invalid UTF-8. On a bad escape it sets err and writes nothing.
+    fn unicode_escape(buf: byte[], w: int): int {
         let cp = this.hex4();
+        if (this.err != "") { return w; }
         if (cp >= 0xD800 && cp <= 0xDBFF) {
             // high surrogate — expect a following \uXXXX low surrogate
             if (this.pos + 2 < this.n && this.s[this.pos + 1] == CHAR_BACKSLASH && this.s[this.pos + 2] == CHAR_LOWER_U) {   // \ u
                 this.pos += 2; // move onto the second 'u'
                 let lo = this.hex4();
+                if (this.err != "") { return w; }
                 if (lo >= 0xDC00 && lo <= 0xDFFF) {
                     cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                 } else {
@@ -342,7 +366,7 @@ class Parser {
                     // second escape's character (itself replaced if stray)
                     let second = lo;
                     if (second >= 0xD800 && second <= 0xDFFF) { second = 0xFFFD; }
-                    return utf8_encode(0xFFFD) + utf8_encode(second);
+                    return put_utf8(buf, put_utf8(buf, w, 0xFFFD), second);
                 }
             } else {
                 cp = 0xFFFD; // unpaired high surrogate
@@ -350,7 +374,7 @@ class Parser {
         } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
             cp = 0xFFFD; // stray low surrogate
         }
-        return utf8_encode(cp);
+        return put_utf8(buf, w, cp);
     }
 
     // Reads 4 hex digits starting just after the current 'u'; advances pos to
@@ -532,7 +556,7 @@ export fn jsonStrings(xs: string[]): string {
 
 // Generic array encoder: `emit(sb, elem)` appends one element's JSON. Callers
 // that need a type the typed helpers above don't cover supply their own emit —
-// e.g. jsonArray(rows, (sb, r) => quote_into(sb, r.name)). No DOM nodes.
+// e.g. jsonArray(rows, (sb, r) => json_quote_into(sb, r.name)). No DOM nodes.
 export fn jsonArray<T>(xs: T[], emit: fn(StringBuilder, T)): string {
     let sb = new StringBuilder(xs.len * 8 + 2);
     sb.append("[");
@@ -741,32 +765,51 @@ export fn json_quote(s: string): string {
     return sb.toString();
 }
 
+// json_quote(s) appended to sb: no string in between. The way to put a string
+// into JSON being built by hand.
+export fn json_quote_into(sb: StringBuilder, s: string) { quote_into(sb, s); }
+
 // Append `s` as a JSON string literal (with surrounding quotes) into `sb`,
 // escaping runs directly into the builder — no intermediate O(n²) string.
+// Most strings need no escaping, so the first pass is integer compares only:
+// find the first byte that needs it. None (the usual case) means the string is
+// appended whole, with no per-byte work and no copy. Otherwise the escaping
+// loop starts there, appending each run between escapes with appendSlice so no
+// piece becomes a string of its own. Escaped: '"', '\\', and every byte below
+// 0x20; '/', DEL and UTF-8 pass through (examples/130_json_quote.vt).
 fn quote_into(sb: StringBuilder, s: string) {
-    sb.append("\"");
-    let runStart = 0;
+    let n = s.len;
     let i = 0;
-    while (i < s.len) {
+    while (i < n) {
         let c = s[i];
-        let esc = "";
-        if (c == CHAR_DQUOTE) { esc = "\\\""; }   // "
-        else if (c == CHAR_BACKSLASH) { esc = "\\\\"; }   // backslash
-        else if (c == CHAR_LF) { esc = "\\n"; }   // newline
-        else if (c == CHAR_CR) { esc = "\\r"; }   // carriage return
-        else if (c == CHAR_TAB) { esc = "\\t"; }   // tab
-        else if (c == CHAR_BS) { esc = "\\b"; }   // backspace
-        else if (c == CHAR_FF) { esc = "\\f"; }   // form feed
-        else if (c < 0x20) { esc = fmt("\\u%04x", [fi(c)]); }
-        if (esc != "") {
-            if (i > runStart) { sb.append(s.slice(runStart, i)); }
-            sb.append(esc);
+        if (c == CHAR_DQUOTE || c == CHAR_BACKSLASH || c < 0x20) { break; }
+        i += 1;
+    }
+    sb.appendByte(CHAR_DQUOTE);
+    if (i == n) {
+        sb.append(s);
+        sb.appendByte(CHAR_DQUOTE);
+        return;
+    }
+    let runStart = 0;
+    while (i < n) {
+        let c = s[i];
+        if (c == CHAR_DQUOTE || c == CHAR_BACKSLASH || c < 0x20) {
+            sb.appendSlice(s, runStart, i);
+            if (c == CHAR_DQUOTE) { sb.append("\\\""); }
+            else if (c == CHAR_BACKSLASH) { sb.append("\\\\"); }
+            else if (c == CHAR_LF) { sb.append("\\n"); }
+            else if (c == CHAR_CR) { sb.append("\\r"); }
+            else if (c == CHAR_TAB) { sb.append("\\t"); }
+            else if (c == CHAR_BS) { sb.append("\\b"); }
+            else if (c == CHAR_FF) { sb.append("\\f"); }
+            else { sb.append(fmt("\\u%04x", [fi(c)])); }
             runStart = i + 1;
         }
         i += 1;
     }
-    if (s.len > runStart) { sb.append(s.slice(runStart, s.len)); }
-    sb.append("\"");
+    sb.appendSlice(s, runStart, n);
+    sb.appendByte(CHAR_DQUOTE);
 }
 
 // ---- byte helpers --------------------------------------------------------
@@ -779,31 +822,26 @@ fn hex_digit(c: int): int {
 }
 
 
-fn chr(code: int): string {
-    let b = bytes(2);
-    b[0] = code as byte;
-    return str(b as cstring);
-}
-
-fn utf8_encode(cp: int): string {
-    if (cp < 0x80) { return chr(cp); }
+// Write code point cp into buf at w as UTF-8; returns the new w.
+fn put_utf8(buf: byte[], w: int, cp: int): int {
+    if (cp < 0x80) {
+        buf[w] = cp as byte;
+        return w + 1;
+    }
     if (cp < 0x800) {
-        let b = bytes(3);
-        b[0] = (0xC0 | (cp >> 6)) as byte;
-        b[1] = (0x80 | (cp & 0x3F)) as byte;
-        return str(b as cstring);
+        buf[w] = (0xC0 | (cp >> 6)) as byte;
+        buf[w + 1] = (0x80 | (cp & 0x3F)) as byte;
+        return w + 2;
     }
     if (cp < 0x10000) {
-        let b = bytes(4);
-        b[0] = (0xE0 | (cp >> 12)) as byte;
-        b[1] = (0x80 | ((cp >> 6) & 0x3F)) as byte;
-        b[2] = (0x80 | (cp & 0x3F)) as byte;
-        return str(b as cstring);
+        buf[w] = (0xE0 | (cp >> 12)) as byte;
+        buf[w + 1] = (0x80 | ((cp >> 6) & 0x3F)) as byte;
+        buf[w + 2] = (0x80 | (cp & 0x3F)) as byte;
+        return w + 3;
     }
-    let b = bytes(5);
-    b[0] = (0xF0 | (cp >> 18)) as byte;
-    b[1] = (0x80 | ((cp >> 12) & 0x3F)) as byte;
-    b[2] = (0x80 | ((cp >> 6) & 0x3F)) as byte;
-    b[3] = (0x80 | (cp & 0x3F)) as byte;
-    return str(b as cstring);
+    buf[w] = (0xF0 | (cp >> 18)) as byte;
+    buf[w + 1] = (0x80 | ((cp >> 12) & 0x3F)) as byte;
+    buf[w + 2] = (0x80 | ((cp >> 6) & 0x3F)) as byte;
+    buf[w + 3] = (0x80 | (cp & 0x3F)) as byte;
+    return w + 4;
 }

@@ -560,7 +560,7 @@ Use `foldCase` or a `Collator` for case-insensitive comparison of real text;
 | HTML text / attribute | `html_escape`, `html_escape_attr`, `html_unescape` — `vyto/util/html` |
 | URL components | `url_encode`, `url_encode_path`, `url_encode_form`, `url_decode`, `url_decode_form` — `vyto/util/url` |
 | Base64 / quoted-printable | `base64_encode`, `base64url_encode`, `base64_decode`, `qp_encode`, `qp_decode` — `vyto/util/mime` |
-| JSON string quoting | `json_quote` — `vyto/util/json` |
+| JSON string quoting | `json_quote(s)`, or `json_quote_into(sb, s)` to append to a `StringBuilder` with no string in between — `vyto/util/json` |
 | printf-style formatting | `fmt(f, args)` with `fi`/`fl`/`ff`/`fs`/`fb` — `vyto/util/fmt` |
 | Numbers as text | `fixed(x, prec)`, `hex`, `oct`, `bin`, `commas` — `vyto/util/fmt` |
 

@@ -1,0 +1,100 @@
+// vyto/util/json — how json_parse decodes a string: every escape, surrogate
+// pairs and the broken ones, the errors and where they are reported, keys as
+// well as values, and that decoding stays linear in the string's length.
+//
+// A string with no escape is a slice of the input. One with escapes is decoded
+// into a single buffer the size of the raw string (no escape decodes to more
+// bytes than it is spelled with), so a string escaped all through costs the
+// same per byte as any other, and a \u0000 is kept as a real NUL byte.
+import { json_parse, json_quote } from "vyto/util/json";
+import { StringBuilder } from "vyto/util/text";
+import { monoMs } from "vyto/util/time";
+
+// The decoded bytes, spelled so every one is visible: printable ASCII as is,
+// everything else as <XX>.
+fn show(s: string): string {
+    let sb = new StringBuilder(s.len * 2 + 2);
+    let i = 0;
+    while (i < s.len) {
+        let c = s[i];
+        if (c >= 0x20 && c < 0x7f) { sb.appendByte(c); }
+        else {
+            sb.append("<");
+            let hex = "0123456789abcdef";
+            sb.appendByte(hex[c >> 4]).appendByte(hex[c & 15]);
+            sb.append(">");
+        }
+        i += 1;
+    }
+    return sb.toString();
+}
+
+// Parse a JSON text holding one string, as a value and as an object key.
+fn p(label: string, text: string) {
+    let v = json_parse(text);
+    if (v.parseError() != "") {
+        print(label + ": error: " + v.parseError());
+        return;
+    }
+    let k = json_parse("{" + text + ":1}");
+    let note = "";
+    if (k.parseError() != "") { note = "  KEY ERROR: " + k.parseError(); }
+    else if (k.objKeys()[0] != v.asString()) { note = "  KEY DIFFERS"; }
+    print(label + ": " + str(v.asString().len) + " bytes [" + show(v.asString()) + "]" + note);
+}
+
+fn main() {
+    print("-- no escapes");
+    p("empty", "\"\"");
+    p("plain", "\"hello\"");
+    p("utf-8", "\"café ✓\"");
+
+    print("-- each escape");
+    p("quote", "\"a\\\"b\"");
+    p("backslash", "\"a\\\\b\"");
+    p("slash", "\"a\\/b\"");
+    p("b f n r t", "\"\\b\\f\\n\\r\\t\"");
+    p("at start and end", "\"\\nmid\\n\"");
+    p("only escapes", "\"\\\"\\\\\\/\"");
+
+    print("-- \\u");
+    p("ascii", "\"\\u0041\"");
+    p("2 bytes", "\"\\u00e9\"");
+    p("3 bytes", "\"\\u2713\"");
+    p("upper hex", "\"\\u00E9\"");
+    p("pair", "\"\\ud83d\\ude00\"");
+    p("NUL kept", "\"a\\u0000b\"");
+    p("unpaired high", "\"x\\ud83dy\"");
+    p("high then not low", "\"\\ud83d\\u0041\"");
+    p("high then high", "\"\\ud83d\\ud83d\"");
+    p("stray low", "\"\\ude00\"");
+    p("high at the end", "\"\\ud83d\"");
+
+    print("-- errors");
+    p("unterminated", "\"abc");
+    p("unterminated after escape", "\"a\\nbc");
+    p("backslash at the end", "\"abc\\");
+    p("bad escape", "\"a\\qb\"");
+    p("bad hex", "\"\\u00g0\"");
+    p("short hex", "\"\\u00\"");
+    p("hex cut off", "\"\\u0");
+    p("bad hex in the pair", "\"\\ud83d\\uzzzz\"");
+    p("bad hex after an escape", "\"\\n\\u12x4\"");
+
+    print("-- round trip through json_quote");
+    let raw = "say \"hi\"\n\ttab \\ é ✓ 😀 \x01 \x1f end";
+    let back = json_parse(json_quote(raw)).asString();
+    print("same: " + str(back == raw));
+    let withNul = "a\0b";
+    print("with a NUL, same: " + str(json_parse(json_quote(withNul)).asString() == withNul));
+
+    print("-- linear: an escape every 12 bytes, 1 MB");
+    let sb = new StringBuilder(1100000);
+    while (sb.len() < 1048576) { sb.append("line of log\n"); }
+    let big = sb.toString();
+    let doc = json_quote(big);
+    let t0 = monoMs();
+    let v = json_parse(doc);
+    let ms = monoMs() - t0;
+    print("decoded " + str(v.asString().len) + " bytes, same: " + str(v.asString() == big) + ", under 2 s: " + str(ms < 2000));
+}

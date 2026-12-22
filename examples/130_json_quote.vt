@@ -1,0 +1,78 @@
+// vyto/util/json — how a string is quoted: json_quote, json_quote_into and
+// stringify all escape the same way, byte for byte.
+//
+// Escaped: the quote, the backslash, and every byte below 0x20 (\n \r \t \b \f
+// by name, the rest as \u00XX, NUL included). Passed through untouched: '/',
+// DEL (0x7f) and every byte of UTF-8. Most strings need no escaping at all and
+// take the fast path (appended whole); a string needing it takes the escaping
+// loop from its first such byte. Both paths are exercised at every position.
+import { json_quote, json_quote_into, jstr, json_parse } from "vyto/util/json";
+import { StringBuilder } from "vyto/util/text";
+
+// A byte string from codes, for the bytes a literal cannot spell (not NUL).
+fn of(codes: int[]): string {
+    let sb = new StringBuilder(codes.len + 1);
+    for (let c in codes) { sb.appendByte(c); }
+    return sb.toString();
+}
+
+// json_quote, then json_quote_into and stringify must agree with it, and the
+// result must parse back to the input.
+fn q(label: string, s: string) {
+    let a = json_quote(s);
+    let sb = new StringBuilder(8);
+    sb.append("<");
+    json_quote_into(sb, s);
+    sb.append(">");
+    let agree = sb.toString() == "<" + a + ">" && jstr(s).stringify() == a;
+    let back = json_parse(a).asString() == s;
+    let note = "";
+    if (!agree) { note = note + "  DISAGREE"; }
+    if (!back) { note = note + "  NO ROUND TRIP"; }
+    print(label + ": " + a + note);
+}
+
+fn main() {
+    print("-- nothing to escape: the fast path");
+    q("empty", "");
+    q("plain", "Fast tomorrow small bug big droplet.");
+    q("slash and DEL", "a/b" + of([0x7f]) + "c");
+    q("utf-8", "café ✓ 😀");
+
+    print("-- each escape, alone");
+    q("quote", "\"");
+    q("backslash", "\\");
+    q("newline", "\n");
+    q("return", "\r");
+    q("tab", "\t");
+    q("backspace", of([8]));
+    q("form feed", of([12]));
+
+    print("-- every other control byte");
+    // NUL from a literal: built with of(), StringBuilder.toString() would stop
+    // at it (vyto/util/text documents this) and the test would quote "<".
+    q("byte 0", "<\0>");
+    let i = 1;
+    while (i < 0x20) {
+        if (i != 8 && i != 9 && i != 10 && i != 12 && i != 13) {
+            q("byte " + str(i), "<" + of([i]) + ">");
+        }
+        i += 1;
+    }
+
+    print("-- the first escape at the start, middle and end");
+    q("start", "\"quoted\" at the start");
+    q("middle", "say \"hi\" \\ back\nslash");
+    q("end", "ends in a newline\n");
+    q("only escapes", "\"\\\n\"");
+    q("utf-8 then escape", "é\t✓");
+
+    print("-- a long string, clean and with one escape");
+    let long = new StringBuilder(4096);
+    let k = 0;
+    while (k < 100) { long.append("keepalive throughput "); k += 1; }
+    let clean = long.toString();
+    let a = json_quote(clean);
+    print("clean " + str(clean.len) + " bytes -> " + str(a.len) + ", unchanged inside: " + str(a == "\"" + clean + "\""));
+    q("long with a late tab", clean.slice(0, 40) + "\t" + clean.slice(40, 60));
+}

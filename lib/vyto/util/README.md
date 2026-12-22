@@ -41,7 +41,7 @@ uuid4()                                   // "5f2b0c18-6a3e-4d71-9c2a-1e7f3b8d4a
 | `vyto/util/fmt` ⚙ | printf-style formatting: `fmt`, `fixed`, `hex`, `commas` |
 | `vyto/util/sort` · `vyto/util/array` | `sort_by`, `binary_search` · array constructors |
 | `vyto/util/time` ⚙ · `vyto/util/date` ⚙ | monotonic and wall clocks, `Timer` · calendar dates |
-| `vyto/util/json` | `JsonValue`, `json_parse`, `json_encode`, `json_quote` |
+| `vyto/util/json` | `JsonValue`, `json_parse`, `json_encode`, `json_quote`, `json_quote_into` |
 | `vyto/util/csv` | RFC 4180 reader/writer, `Dialect`, `csv_sniff`, streaming over files |
 | `vyto/util/xml` | `XmlReader` (pull) and `XmlNode` (DOM), namespaces, entities |
 | `vyto/util/toml` | TOML v1.0, parsed into a `JsonValue` |
