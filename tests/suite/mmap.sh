@@ -4,21 +4,6 @@
 # A case of tests/run_tests.sh; runs alone too: sh tests/suite/mmap.sh
 . "$(dirname "$0")/_prelude.sh"
 
-# --- vyto/mmap: mapping a file as a zero-copy byte[] view. The check that
-#     matters most is a view outliving its Mapping -- the view retains it, so
-#     the pages cannot be unmapped underneath. Also sub-views, windowed maps
-#     (the offset the shim rounds down), read/write + msync, anonymous
-#     mappings, and the LE/BE decoders ---
-got=$(./vytoc run tests/fixtures/mmap_basics.vt 2>&1)
-if [ "$got" = "$(cat tests/fixtures/mmap_basics.expected)" ]; then
-    echo "PASS mmap_basics"
-else
-    echo "FAIL mmap_basics"
-    echo "--- expected ---"; cat tests/fixtures/mmap_basics.expected
-    echo "--- got ---"; printf '%s\n' "$got"
-    fail=1
-fi
-
 # --- vyto/mmap guards: a view is fixed-length and (over a read-only mapping)
 #     unwritable. Grep-style rather than a golden, because a panic aborts the
 #     process and truncates stdout. Without these the read-only cases would be

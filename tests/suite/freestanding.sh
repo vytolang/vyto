@@ -173,22 +173,6 @@ else
     echo "FAIL freestanding_notify_stub (vyto/desktop/notify's VT_NO_LIBC arm does not build)"
     fail=1
 fi
-# vyto/win/d2d off Windows. Its shim is all COM and Direct2D behind
-# `#if defined(_WIN32) && !defined(VT_NO_LIBC)`; everywhere else a stub arm
-# answers. Two checks, because they catch different rot: the hosted run proves
-# the package links and reports itself unavailable; the freestanding build
-# proves no include escaped the guard. The archive check reads nm rather than
-# trusting the exit status: ar resolves nothing, so a broken guard would still
-# "build". The stub object must reference no external symbol at all.
-got=$(./vytoc run tests/fixtures/d2d_stub.vt 2>&1)
-if [ "$got" = "$(cat tests/fixtures/d2d_stub.expected)" ]; then
-    echo "PASS d2d_stub"
-else
-    echo "FAIL d2d_stub"
-    echo "--- expected ---"; cat tests/fixtures/d2d_stub.expected
-    echo "--- got ---"; echo "$got"
-    fail=1
-fi
 if ./vytoc build tests/fixtures/d2d_stub.vt --freestanding --cc gcc \
         -o examples/.vyto-cache/libd2d_fs.a >/dev/null 2>&1; then
     d2d_obj=$(nm -A examples/.vyto-cache/libd2d_fs.a 2>/dev/null \

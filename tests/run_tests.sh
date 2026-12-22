@@ -80,6 +80,9 @@ plan=tests/tmp/plan
              "./vytoc run $src"
     done
 
+    # Declarative cases, already in plan form (fixture goldens).
+    cat tests/suite/*.plan
+
     for f in tests/suite/[a-z]*.sh; do
         name=$(basename "$f" .sh)
         [ "$name" = runner ] && continue

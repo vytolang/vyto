@@ -15,17 +15,6 @@ if [ -r /proc/self/status ]; then
     fi
 fi
 
-# --- WinManifest: validation and render, no mingw needed (pure Vyto) ---
-got=$(./vytoc run tests/fixtures/win_manifest_validate.vt 2>&1)
-if [ "$got" = "$(cat tests/fixtures/win_manifest_validate.expected)" ]; then
-    echo "PASS win_manifest_validate"
-else
-    echo "FAIL win_manifest_validate"
-    echo "--- expected ---"; cat tests/fixtures/win_manifest_validate.expected
-    echo "--- got ---"; echo "$got"
-    fail=1
-fi
-
 # --- Window.set_icon reaches the surface and is a safe no-op headless ---
 got=$(VS_HEADLESS=1 ./vytoc run tests/fixtures/set_icon_headless.vt 2>&1)
 if [ "$got" = "set_icon ok" ]; then
