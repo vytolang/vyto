@@ -22,10 +22,15 @@ vytobind: src/vytobind.c src/util.c src/util.h
 vytopack: vytoc $(wildcard src/vytopack/*.vt)
 	./vytoc build src/vytopack/vytopack.vt -o $@ --modpath src --release
 
-.PHONY: all test test-charts test-mobile test-win test-wine test-desktop test-print test-pack test-dev test-skill clean clean-cache
+.PHONY: all test test-clang test-charts test-mobile test-win test-wine test-desktop test-print test-pack test-dev test-skill clean clean-cache
 
 test: vytoc vytobind
 	./tests/run_tests.sh
+
+# The host cases again, every one built by clang: a result that holds under gcc
+# and not clang is a bug in the emitted C (see tests/run_tests.sh, --cc).
+test-clang: vytoc vytobind
+	./tests/run_tests.sh --cc clang
 
 # Just the chart / mobile widget cases, which `make test` also runs: a quick
 # loop while working on lib/vyto/ui/chart.vt or lib/vyto/mobile/android/ui.vt.

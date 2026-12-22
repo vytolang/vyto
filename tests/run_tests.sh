@@ -17,12 +17,30 @@
 #   sh tests/run_tests.sh --list               every case, with its last time
 #   sh tests/suite/regex.sh                    one topic file, without the runner
 #
+# A compiler leg (make test-clang):
+#
+#   sh tests/run_tests.sh --cc clang           host cases built with clang
+#
+# --cc must come first. It runs every case that builds for the host (examples,
+# error goldens, UI, fixtures, and the setup they need) with VYTO_CC set; the
+# topic files are left out, since many pass their own --cc or --target, which
+# VYTO_CC would override. C leaves things to the compiler that gcc and clang
+# really decide differently (evaluation order did, until vytoc pinned it), so a
+# result that holds under one and not the other is a bug in the emitted C.
+#
 # VYTO_TEST_JOBS sets the pool size (default: CPU count) and VYTO_TEST_TIMEOUT
 # the per-case limit (default 300 s). A failing case's output is kept under
 # tests/tmp/got/ and its scratch under tests/tmp/case/.
 set -u
 cd "$(dirname "$0")/.."
 mkdir -p tests/tmp
+
+cc_leg=""
+if [ "${1:-}" = "--cc" ]; then
+    [ $# -ge 2 ] || { echo "usage: run_tests.sh --cc CMD [runner args]"; exit 2; }
+    cc_leg=$2; shift 2
+    case "$cc_leg" in *"'"*) echo "--cc: a command with a ' in it is not supported"; exit 2 ;; esac
+fi
 
 # Stamped first so suite_left_sources_alone (the last check) can tell whether
 # this run moved the mtime of anything a cache decision reads.
@@ -92,6 +110,16 @@ plan=tests/tmp/plan
     done
 } > "$plan"
 
+times=tests/tmp/.vytotest-times
+if [ -n "$cc_leg" ]; then
+    # host cases only, each built by $cc_leg; the setup cases stay as they are
+    grep -v '^case [a-z_]* \(needs=[a-z_,]* \)\{0,1\}-- sh tests/suite/' "$plan" |
+        grep '^case ' | sed "s| -- | -- env VYTO_CC='$cc_leg' |" > "$plan.cc"
+    grep -E '^case (greeter|cbwrap|prebuilt_so)( |$)' "$plan" >> "$plan.cc"
+    mv "$plan.cc" "$plan"
+    times="$times-$(printf '%s' "$cc_leg" | tr -c 'A-Za-z0-9' _)"
+fi
+
 if [ $# -eq 0 ]; then   # a full run reports what it does not run
     for src in examples/[0-9]*.vt; do
         name=$(basename "$src" .vt)
@@ -99,7 +127,7 @@ if [ $# -eq 0 ]; then   # a full run reports what it does not run
     done
 fi
 
-"$rt" "$@" "$plan"
+"$rt" --times "$times" "$@" "$plan"
 rc=$?
 [ "$rc" -eq 130 ] && exit 130
 

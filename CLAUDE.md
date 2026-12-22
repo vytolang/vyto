@@ -21,6 +21,7 @@ Every piece of builtin library code must adhere to this goal.
 ```sh
 make                  # builds vytoc + vytobind + vytopack
 make test             # the suite: examples, error goldens, UI, tests/suite/*.sh
+make test-clang       # the host cases again, every one built by clang
 make test-dev         # unit tests under tests/unit/ (vyto/dev/test)
 make test-pack        # vytopack: install, manifest, audit, shell-injection
 make test-charts      # just the lib/vyto/ui/chart.vt cases (also in make test)
@@ -38,6 +39,7 @@ after touching its area, and all of them before a release:
 | Target | Covers | Split out because |
 |---|---|---|
 | `test-pack` | 36 checks over `src/vytopack` — install, manifest parsing, `audit`, and the URL/rev/dir rejection cases | shells out to `git` repeatedly. No network: it clones a throwaway repo it creates under `tests/tmp` |
+| `test-clang` | the ~375 host cases (examples, error goldens, UI, fixtures), each built with `VYTO_CC=clang` | a second compiler is a second full set of objects (~70 s cold); the topic files are left out because many pass their own `--cc`/`--target`, which `VYTO_CC` would override |
 | `test-dev` | unit tests in `tests/unit/` written against `lib/vyto/dev/test` — assertions on values, not a stdout diff | the framework's own selftest is deliberately red, and four fixtures must be *reported* failing, so it needs its own verdict logic |
 | `test-win` | the windows-x64 portable slice | only *stages* into `tests/tmp/win-x64`; runs nothing. Copy it to a Windows box to execute |
 | `test-wine` | the same slice, run under Wine | Wine is not Windows 7: a fast first check, not the check of record. Prefix in `~/.cache/vyto/wineprefix` |
@@ -307,7 +309,7 @@ argument expressions. A receiver is stored first only when it runs code
 (`f().slice(...)`); a receiver that is a path (`this.items.push(g())`) is read
 after the arguments, on purpose. Template holes and array literals were
 already ordered the same way. `examples/123_eval_order.vt` checks it; run it
-with `--cc clang` too, since `make test` is gcc only.
+under `make test-clang` too, since `make test` is gcc only.
 
 **`native/src/*.c` is globbed flat and every file compiles on every target.**
 There is no per-file platform filter. A platform-specific source must wrap its
