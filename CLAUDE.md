@@ -19,7 +19,7 @@ Every piece of builtin library code must adhere to this goal.
 ## Build and test
 
 ```sh
-make                  # builds vytoc + vytobind + vytopack
+make                  # builds vytoc + vytobind + vytopack + vytotest
 make test             # the suite: examples, error goldens, UI, tests/suite/*.sh
 make test-clang       # the host cases again, every one built by clang
 make test-dev         # unit tests under tests/unit/ (vyto/dev/test)
@@ -54,7 +54,10 @@ Anything touching `safety.vt` needs this target, not `make test`.
 ### How the suite runs, and how a case is scored
 
 `tests/run_tests.sh` writes a plan of ~360 cases and hands it to
-**`tests/vytotest.c`**, a small C runner it compiles into `tests/tmp`. All cases
+**`src/vytotest.c`**, a small C runner it compiles into `tests/tmp` (so the
+suite always runs the runner in the tree). `make` also builds it as
+`./vytotest`, for other projects' suites: a Vyto app's `run_tests.sh` can write
+its own plan and run it with the `vytotest` beside `vytoc`. All cases
 share one pool: examples, error goldens, UI/snapshot goldens (charts and mobile
 included), and one case per **`tests/suite/<topic>.sh`** file for everything
 else. About 40 s warm at `-j 4`, which is the CPU floor: what is left is work,

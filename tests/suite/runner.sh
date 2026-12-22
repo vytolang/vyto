@@ -1,5 +1,5 @@
 #!/bin/sh
-# tests/vytotest.c refuses what it exists to refuse
+# src/vytotest.c refuses what it exists to refuse
 #
 # A case of tests/run_tests.sh; runs alone too: sh tests/suite/runner.sh
 #
@@ -12,7 +12,7 @@
 
 rt="$(pwd)/tests/tmp/vytotest"
 if [ ! -x "$rt" ]; then
-    cc -std=c99 -O2 -o "$rt" tests/vytotest.c || { echo "FAIL runner_selftest (cannot build it)"; exit 1; }
+    cc -std=c99 -O2 -o "$rt" src/vytotest.c || { echo "FAIL runner_selftest (cannot build it)"; exit 1; }
 fi
 
 # The nested runner works in its own directory, so its tests/tmp/case and

@@ -1,7 +1,7 @@
 #!/bin/sh
 # The Vyto test suite (make test).
 #
-# Writes a PLAN of every case and hands it to tests/vytotest.c, which runs the
+# Writes a PLAN of every case and hands it to src/vytotest.c, which runs the
 # cases in one pool and scores each strictly; read its header for the rules. A
 # case is one of:
 #
@@ -50,9 +50,9 @@ touch "$src_stamp"
 # The runner, rebuilt when its source differs from the copy it was built from
 # (by content: an mtime test can miss an edit made in the same second).
 rt=tests/tmp/vytotest
-if [ ! -x "$rt" ] || ! cmp -s tests/vytotest.c "$rt.c"; then
-    cc -std=c99 -O2 -o "$rt.new" tests/vytotest.c && mv "$rt.new" "$rt" &&
-        cp tests/vytotest.c "$rt.c" || { echo "FATAL: cannot build $rt"; exit 1; }
+if [ ! -x "$rt" ] || ! cmp -s src/vytotest.c "$rt.c"; then
+    cc -std=c99 -O2 -o "$rt.new" src/vytotest.c && mv "$rt.new" "$rt" &&
+        cp src/vytotest.c "$rt.c" || { echo "FATAL: cannot build $rt"; exit 1; }
 fi
 
 plan=tests/tmp/plan

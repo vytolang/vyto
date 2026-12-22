@@ -3,10 +3,15 @@ CFLAGS  ?= -std=c99 -O2 -Wall -Wextra -g
 SRC     := src/main.c src/util.c src/lex.c src/parse.c src/check.c src/emit.c src/peaudit.c
 HDR     := src/util.h src/lex.h src/ast.h src/parse.h src/check.h src/emit.h src/peaudit.h
 
-all: vytoc vytobind vytopack
+all: vytoc vytobind vytopack vytotest
 
 vytoc: $(SRC) $(HDR)
 	$(CC) $(CFLAGS) -o $@ $(SRC)
+
+# The test runner: runs a plan of independent cases in one pool (tests/run_tests.sh,
+# and any Vyto project's suite; read its header).
+vytotest: src/vytotest.c
+	$(CC) $(CFLAGS) -o $@ src/vytotest.c
 
 vytobind: src/vytobind.c src/util.c src/util.h
 	$(CC) $(CFLAGS) -o $@ src/vytobind.c src/util.c
@@ -24,12 +29,12 @@ vytopack: vytoc $(wildcard src/vytopack/*.vt)
 
 .PHONY: all test test-clang test-charts test-mobile test-win test-wine test-desktop test-print test-pack test-dev test-skill clean clean-cache
 
-test: vytoc vytobind
+test: vytoc vytobind vytotest
 	./tests/run_tests.sh
 
 # The host cases again, every one built by clang: a result that holds under gcc
 # and not clang is a bug in the emitted C (see tests/run_tests.sh, --cc).
-test-clang: vytoc vytobind
+test-clang: vytoc vytobind vytotest
 	./tests/run_tests.sh --cc clang
 
 # Just the chart / mobile widget cases, which `make test` also runs: a quick
@@ -91,5 +96,5 @@ clean-cache:
 	rm -rf tests/tmp
 
 clean: clean-cache
-	rm -f vytoc vytobind vytopack
+	rm -f vytoc vytobind vytopack vytotest
 	rm -rf examples/greeter/native examples/greeter/greeter.vt

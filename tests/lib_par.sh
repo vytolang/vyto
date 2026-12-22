@@ -3,7 +3,7 @@
 # Sourced by tests/run_tests_dev.sh and by the worker scripts par_run starts.
 # Not executable on its own — it defines functions and expects the caller to
 # have cd'd to the repo root and created tests/tmp. The main suite has its
-# own runner now (tests/vytotest.c), which is what these helpers grew into.
+# own runner now (src/vytotest.c), which is what these helpers grew into.
 #
 # Every case in a parallel section compiles its own C, which is the expensive
 # part and is CPU-bound. That is safe because .vyto-cache is keyed by ENTRY FILE

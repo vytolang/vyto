@@ -1,7 +1,7 @@
 # Sourced first by every tests/suite/*.sh. Not a case itself (the leading _
 # keeps it out of the plan).
 #
-# Each topic file is one case of tests/run_tests.sh: the runner (tests/vytotest.c)
+# Each topic file is one case of tests/run_tests.sh: the runner (src/vytotest.c)
 # runs it with the others in one pool, so a file must not depend on another
 # having run first, nor write to a path another writes. Its own scratch belongs
 # under $CASE_TMP (set by the runner; tests/tmp/case/<name> when run alone) or
