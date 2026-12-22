@@ -1,0 +1,70 @@
+// Array slice and concat copy their range in one step (one allocation of the
+// exact size, one memcpy) instead of pushing element by element. For arrays of
+// references that copy must also take a reference to each element, so a slice
+// keeps its elements alive after the original is gone, and dropping both
+// frees each element exactly once. Object counts (vyto/dev/objstats, on in
+// debug builds) check that: nothing leaks and nothing is freed early.
+import { obj_live } from "vyto/dev/objstats";
+
+class Item {
+    n: int;
+    fn init(n: int) { this.n = n; }
+}
+
+fn ns(xs: Item[]): string {
+    let s = "";
+    for (let x in xs) { s = s + str(x.n) + " "; }
+    return s.trim();
+}
+
+fn make(k: int): Item[] {
+    let xs: Item[] = [];
+    for (let i in 0..k) { xs.push(new Item(i)); }
+    return xs;
+}
+
+fn main() {
+    print("-- int[] and byte[]");
+    let a = [1, 2, 3, 4, 5];
+    let b = a.slice(1, 4);
+    a[1] = 99;
+    print("slice " + str(b.len) + ": " + str(b[0]) + " " + str(b[1]) + " " + str(b[2]) + " (original changed after: " + str(a[1]) + ")");
+    print("empty slice: " + str(a.slice(2, 2).len) + ", whole: " + str(a.slice(0, 5).len));
+    b.push(6);
+    print("a slice grows on its own: " + str(b.len) + ", original " + str(a.len));
+    let c = a.concat(b);
+    print("concat " + str(c.len) + ": first " + str(c[0]) + " last " + str(c[c.len - 1]));
+    let self2 = a.concat(a);
+    print("self concat " + str(self2.len) + ": " + str(self2[4]) + " " + str(self2[5]));
+    let raw = bytes(300000);
+    for (let i in 0..raw.len) { raw[i] = (i % 251) as byte; }
+    let mid = raw.slice(1000, 299000);
+    let ok = mid.len == 298000;
+    for (let i in 0..mid.len) { if (mid[i] != raw[i + 1000]) { ok = false; } }
+    print("byte[] slice of 298000 matches: " + str(ok));
+
+    print("-- string[]");
+    let words = "alpha beta gamma delta".split(" ");
+    let mid2 = words.slice(1, 3);
+    words[1] = "changed";
+    print("slice: " + mid2.join(",") + " | concat: " + mid2.concat(words).join(","));
+
+    print("-- objects: a slice keeps its elements alive");
+    let before = obj_live("Item");
+    let xs = make(6);
+    let part = xs.slice(2, 5);
+    let both = part.concat(xs.slice(0, 1));
+    print("live after making 6: " + str(obj_live("Item") - before));
+    xs = [];
+    print("original dropped: live " + str(obj_live("Item") - before) + ", slice " + ns(part) + ", concat " + ns(both));
+    part = [];
+    print("slice dropped: live " + str(obj_live("Item") - before) + ", concat " + ns(both));
+    both = [];
+    print("all dropped: live " + str(obj_live("Item") - before));
+    let again = make(4);
+    let twice = again.concat(again);
+    again = [];
+    print("self concat of 4, original dropped: live " + str(obj_live("Item") - before) + ", " + ns(twice));
+    twice = [];
+    print("all dropped: live " + str(obj_live("Item") - before));
+}

@@ -118,11 +118,37 @@ void vt_arr_extend(VtArray *a, VtArray *o, const char *file, int line) {
     for (int64_t i = 0; i < n; i++) vt_arr_push(a, o->data + i * o->elem_size);
 }
 
+/* Append n elements of `a` starting at lo to the fresh array r, whose capacity
+ * the caller has already reserved: one memcpy, then a retain per element when
+ * they are references. This is what a vt_arr_push per element did, without a
+ * call, a capacity check and a doubling realloc for every one of them (a
+ * 1 MB byte[] slice was a million pushes and twenty reallocs). */
+static void arr_append_range(VtArray *r, const VtArray *a, int64_t lo, int64_t n) {
+    if (n <= 0) return;
+    int32_t es = r->elem_size;
+    char *dst = r->data + r->len * es;
+    memcpy(dst, a->data + lo * es, (size_t)(n * es));
+    if (r->elem_ref)
+        for (int64_t i = 0; i < n; i++) vt_retain(*(void **)(dst + i * es));
+    r->len += n;
+}
+
+/* A fresh array with room for exactly n elements. */
+static VtArray *arr_new_cap(int32_t elem_size, bool elem_ref, int64_t n) {
+    VtArray *r = vt_arr_new(elem_size, elem_ref);
+    if (n > 0) {
+        r->data = vt_host_realloc(r->data, (size_t)(n * elem_size));
+        if (!r->data) vt_oom();
+        r->cap = n;
+    }
+    return r;
+}
+
 VtArray *vt_arr_concat(VtArray *a, VtArray *o, const char *file, int line) {
     if (!a || !o) vt_panic_c(file, line, "concat on null array");
-    VtArray *r = vt_arr_new(a->elem_size, a->elem_ref);
-    for (int64_t i = 0; i < a->len; i++) vt_arr_push(r, a->data + i * a->elem_size);
-    for (int64_t i = 0; i < o->len; i++) vt_arr_push(r, o->data + i * o->elem_size);
+    VtArray *r = arr_new_cap(a->elem_size, a->elem_ref, a->len + o->len);
+    arr_append_range(r, a, 0, a->len);
+    arr_append_range(r, o, 0, o->len);
     return r;
 }
 
@@ -134,8 +160,8 @@ VtArray *vt_arr_slice(VtArray *a, int64_t lo, int64_t hi, const char *file, int 
                     (long long)hi, (long long)a->len);
         vt_panic_c(file, line, buf);
     }
-    VtArray *r = vt_arr_new(a->elem_size, a->elem_ref);
-    for (int64_t i = lo; i < hi; i++) vt_arr_push(r, a->data + i * a->elem_size);
+    VtArray *r = arr_new_cap(a->elem_size, a->elem_ref, hi - lo);
+    arr_append_range(r, a, lo, hi - lo);
     return r;
 }
 
