@@ -581,6 +581,26 @@ static void obj_cache_touch(const char *obj) {
     utime(obj, NULL);
 }
 
+/* The private source dir a build compiles its module misses from (see the
+   module loop). Flat, so removing it is unlink-each then rmdir. Also run at
+   exit, so a failed compile (fatal → exit) does not leave it behind. */
+static char *g_private_src;
+
+static void remove_private_src(void) {
+    if (!g_private_src) return;
+    DIR *d = opendir(g_private_src);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            unlink(arena_printf(&g_arena, "%s/%s", g_private_src, de->d_name));
+        }
+        closedir(d);
+    }
+    rmdir(g_private_src);
+    g_private_src = NULL;
+}
+
 static void obj_cache_sweep(const char *root) {
     const char *stamp = arena_printf(&g_arena, "%s/.last-sweep", root);
     struct stat st;
@@ -743,6 +763,11 @@ static Module *load_module(const char *path) {
 
 /* ---- files & processes ---- */
 
+/* Same bytes: leave the file alone, mtime and all. Different: write a
+   pid-suffixed temporary and rename() it over, so a reader sees the old file or
+   the new one and never a truncated one. Two builds of one entry at once (two
+   terminals, or a test pool) share its .vyto-cache: written in place, the
+   second could compile a .c the first had just truncated. */
 static bool write_if_changed(const char *path, const char *data, size_t len, bool *changed) {
     size_t old_len = 0;
     char *old = read_file(path, &old_len);
@@ -750,10 +775,15 @@ static bool write_if_changed(const char *path, const char *data, size_t len, boo
         *changed = false;
         return true;
     }
-    FILE *f = fopen(path, "wb");
+    char *tmp = arena_printf(&g_arena, "%s.tmp.%ld", path, (long)getpid());
+    FILE *f = fopen(tmp, "wb");
     if (!f) return false;
-    fwrite(data, 1, len, f);
-    fclose(f);
+    bool ok = fwrite(data, 1, len, f) == len;
+    if (fclose(f) != 0) ok = false;
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return false;
+    }
     *changed = true;
     return true;
 }
@@ -2231,7 +2261,7 @@ int main(int argc, char **argv) {
     if (!mroot) fatal("no object cache to compile modules into");
     const char *mod_key_cmd = arena_printf(&g_arena, "%s %s%s%s -w -I%s", cc, opt, san, fsflags,
                                            rtdir);
-    const char *mod_cmd_head = arena_printf(&g_arena, "%s -I%s", mod_key_cmd, cache);
+    const char *mod_cmd_head = NULL;   /* set when the first module misses */
     uint64_t rt_digest = dir_digest(rtdir, NULL);
 
     /* Queue the biggest first: the pool then ends on small jobs instead of
@@ -2292,7 +2322,35 @@ int main(int argc, char **argv) {
             obj_cache_touch(obj);
             continue;
         }
-        const char *cpath = arena_printf(&g_arena, "%s/mod_%s.c", cache, o->m->name);
+        /* Compile from a private copy of exactly the text that was keyed: the
+           .c and every header, in a dir of this process's own. The files in
+           `cache` are shared with any other build of this entry running at
+           the same moment, and that build may have emitted different C (a
+           debug run beside a --release one). Compiled from there, an object
+           of its text could land under this key in the SHARED cache and serve
+           every program after. Written only on a miss, so a warm build writes
+           nothing. */
+        if (!mod_cmd_head) {
+            g_private_src = arena_printf(&g_arena, "%s/.src.%ld", cache, (long)getpid());
+            remove_private_src();   /* a pid reused after a crash */
+            g_private_src = arena_printf(&g_arena, "%s/.src.%ld", cache, (long)getpid());
+            if (mkdir(g_private_src, 0755) != 0)
+                fatal("cannot create %s", g_private_src);
+            static bool registered;
+            if (!registered) { atexit(remove_private_src); registered = true; }
+            for (int j = 0; j < nmods; j++) {
+                const char *hp = arena_printf(&g_arena, "%s/mod_%s.h", g_private_src,
+                                              mods[j].m->name);
+                bool ch = false;
+                if (!write_if_changed(hp, mods[j].h.data ? mods[j].h.data : "", mods[j].h.len, &ch))
+                    fatal("cannot write %s", hp);
+            }
+            mod_cmd_head = arena_printf(&g_arena, "%s -I%s", mod_key_cmd, g_private_src);
+        }
+        const char *cpath = arena_printf(&g_arena, "%s/mod_%s.c", g_private_src, o->m->name);
+        bool cch = false;
+        if (!write_if_changed(cpath, o->c.data ? o->c.data : "", o->c.len, &cch))
+            fatal("cannot write %s", cpath);
         cjob_add(mod_cmd_head, cpath, obj, arena_printf(&g_arena, "%s.txt", base),
                  arena_printf(&g_arena, "module '%s'", o->m->name));
         relink = true;
@@ -2305,6 +2363,7 @@ int main(int argc, char **argv) {
        after the shims had finished: a cold build of a UI program was 41
        serial compiles, 6.6 s. */
     run_compile_jobs(verbose);
+    remove_private_src();
     obj_cache_sweep(mroot);
     for (int i = 0; i < nmods; i++) {
         sb_free(&mods[i].h);
@@ -2504,10 +2563,13 @@ int main(int argc, char **argv) {
                                      " -Wl,--subsystem,%s%s",
                                      gui ? "windows" : "console", release ? " -s" : "");
         }
-        char *cmdline = arena_printf(&g_arena, "%s%s%s%s%s%s%s -o %s%s%s%s%s%s -lm", cc, san,
-                                     bundle_flags, gcsec, shared_flag, page_flag, win_flags, exe,
-                                     objs.data, shlibs.data, libs.data, bundle_link,
-                                     rpath_flag);
+#define LINK_CMD(out)                                                                      \
+    arena_printf(&g_arena, "%s%s%s%s%s%s%s -o %s%s%s%s%s%s -lm", cc, san, bundle_flags, gcsec, \
+                 shared_flag, page_flag, win_flags, (out), objs.data, shlibs.data, libs.data, \
+                 bundle_link, rpath_flag)
+        /* The stamp records the command as it names the exe; the link itself
+           writes a temporary beside it and renames it over (see below). */
+        char *cmdline = LINK_CMD(exe);
         /* Relink when the link command itself changed, not only when an object
            was rebuilt. Without this a link-only change — --console, --release's
            strip, a new resource object, a different --cc — left the old exe in
@@ -2528,18 +2590,41 @@ int main(int argc, char **argv) {
             ? arena_printf(&g_arena, "%s\n#sign %s %ld %s", cmdline, sign_pfx,
                            file_mtime(sign_pfx), sign_ts ? sign_ts : "")
             : cmdline;
-        bool lchanged = false;
-        if (!write_if_changed(stamp, stampdata, strlen(stampdata), &lchanged))
-            fatal("cannot write %s", stamp);
+        /* The stamp is written only after the link it describes succeeded.
+           Written first, a second build of the same entry running at once
+           would find it current, skip its own link and run the old exe.
+           The link goes to a temporary and is renamed over the exe, for the
+           same two builds: one running the exe while the other wrote it got
+           ETXTBSY or executed a half-written file. rename() gives the new exe a
+           new inode, and a copy already running keeps its old one. The name
+           keeps a '.' in it, so a mingw driver does not append .exe. */
+        size_t old_len = 0;
+        char *old = read_file(stamp, &old_len);
+        bool lchanged = !old || old_len != strlen(stampdata) ||
+                        memcmp(old, stampdata, old_len) != 0;
         if (lchanged) relink = true;
         if (relink || !file_exists(exe)) {
             linked_now = true;
-            if (run_cmd(cmdline, verbose) != 0) {
-                /* a failed link must not leave a stamp claiming it succeeded */
-                remove(stamp);
+            const char *tmp_exe = arena_printf(&g_arena, "%s/.%s.%ld.vytotmp", dir_of(exe),
+                                               base_of(exe), (long)getpid());
+            char *lcmd = LINK_CMD(tmp_exe);
+            /* a dylib's install name defaults to its -o path: keep it the
+               real one, as it was before the temporary */
+            if (shared && strncmp(triple, "macos", 5) == 0)
+                lcmd = arena_printf(&g_arena, "%s -Wl,-install_name,%s", lcmd, exe);
+            if (run_cmd(lcmd, verbose) != 0) {
+                unlink(tmp_exe);
                 fatal("link failed");
             }
+            if (rename(tmp_exe, exe) != 0) {
+                unlink(tmp_exe);
+                fatal("cannot move the linked executable to %s", exe);
+            }
+            bool sch = false;
+            if (!write_if_changed(stamp, stampdata, strlen(stampdata), &sch))
+                fatal("cannot write %s", stamp);
         }
+#undef LINK_CMD
     }
     /* ship prebuilt libraries next to the executable */
     const char *exedir = dir_of(exe);
@@ -2558,7 +2643,8 @@ int main(int argc, char **argv) {
         if (stat(copy_libs[i], &ss) == 0 && stat(dst, &ds) == 0 &&
             ss.st_size == ds.st_size && ss.st_mtime == ds.st_mtime)
             continue;   /* cp -p kept the mtime: this is the copy we made */
-        const char *tmp = arena_printf(&g_arena, "%s/.%s.vytotmp", exedir, base_of(copy_libs[i]));
+        const char *tmp = arena_printf(&g_arena, "%s/.%s.%ld.vytotmp", exedir,
+                                       base_of(copy_libs[i]), (long)getpid());
         char *cl = arena_printf(&g_arena, "cp -p %s %s", sh_quote(copy_libs[i]), sh_quote(tmp));
         if (run_cmd(cl, verbose) != 0) { unlink(tmp); fatal("cannot copy %s next to the executable", copy_libs[i]); }
         if (rename(tmp, dst) != 0) { unlink(tmp); fatal("cannot copy %s next to the executable", copy_libs[i]); }

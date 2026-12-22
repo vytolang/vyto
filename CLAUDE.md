@@ -20,11 +20,11 @@ Every piece of builtin library code must adhere to this goal.
 
 ```sh
 make                  # builds vytoc + vytobind + vytopack
-make test             # full suite: every examples/NN_*.vt vs its .expected
+make test             # the suite: examples, error goldens, UI, tests/suite/*.sh
 make test-dev         # unit tests under tests/unit/ (vyto/dev/test)
 make test-pack        # vytopack: install, manifest, audit, shell-injection
-make test-charts      # lib/vyto/ui/chart.vt
-make test-mobile      # lib/vyto/mobile/android/ui.vt
+make test-charts      # just the lib/vyto/ui/chart.vt cases (also in make test)
+make test-mobile      # just the lib/vyto/mobile/android/ui.vt cases (also in make test)
 make test-win         # cross-build the windows-x64 slice into tests/tmp/win-x64
 make test-wine        # test-win, then run that slice under Wine (not Windows 7)
 make test-desktop     # vyto/desktop vs the real zenity/kdialog on Xvfb (xdotool)
@@ -38,8 +38,6 @@ after touching its area, and all of them before a release:
 | Target | Covers | Split out because |
 |---|---|---|
 | `test-pack` | 36 checks over `src/vytopack` — install, manifest parsing, `audit`, and the URL/rev/dir rejection cases | shells out to `git` repeatedly. No network: it clones a throwaway repo it creates under `tests/tmp` |
-| `test-charts` | 21 golden cases over `lib/vyto/ui/chart.vt` | leaf package nothing else imports |
-| `test-mobile` | 18 golden cases over `lib/vyto/mobile/android/ui.vt` | same, and the widgets need the headless surface |
 | `test-dev` | unit tests in `tests/unit/` written against `lib/vyto/dev/test` — assertions on values, not a stdout diff | the framework's own selftest is deliberately red, and four fixtures must be *reported* failing, so it needs its own verdict logic |
 | `test-win` | the windows-x64 portable slice | only *stages* into `tests/tmp/win-x64`; runs nothing. Copy it to a Windows box to execute |
 | `test-wine` | the same slice, run under Wine | Wine is not Windows 7: a fast first check, not the check of record. Prefix in `~/.cache/vyto/wineprefix` |
@@ -51,32 +49,49 @@ refusal *reason*, not merely that the command failed, because fault injection
 showed an exit-status-only check passed with validation stubbed out entirely.
 Anything touching `safety.vt` needs this target, not `make test`.
 
-### How a golden is scored
+### How the suite runs, and how a case is scored
 
-Every parallel case (examples, UI, snapshots, charts, mobile) goes through
-`golden_check` in `tests/lib_par.sh`: output is compared **byte for byte** (a
-missing final newline fails), the exit status must be 0, a signal is reported
-by number, and each case runs under a timeout (`VYTO_TEST_TIMEOUT`, default
-300 s, which covers the build). A failing case's output is kept at
-`tests/tmp/got/<section>/<name>`. Error goldens must exit exactly 1.
-`golden_check_selftest`, first in the suite, proves each refusal still fires.
-The ~100 inline cases elsewhere in `run_tests.sh` still use the old
-`got=$(...)` capture, which strips trailing newlines and ignores the status.
-
-**A test must never write under `src/`, `lib/` or `runtime/`, or to `vytoc`.**
-The UI section wipes its cache when any of those is newer than its stamp, so a
-test that rewrites one — even with identical bytes — silently makes every later
-run start cold. One did, for months (~80 s a run). `suite_left_sources_alone`,
-the last check, fails if it happens. Generate into `tests/tmp`.
-
-`make test` runs all 108 examples and is slow. While iterating, build and run
-the single example you care about directly:
+`tests/run_tests.sh` writes a plan of ~360 cases and hands it to
+**`tests/vytotest.c`**, a small C runner it compiles into `tests/tmp`. All cases
+share one pool: examples, error goldens, UI/snapshot goldens (charts and mobile
+included), and one case per **`tests/suite/<topic>.sh`** file for everything
+else. About 40 s warm at `-j 4`, which is the CPU floor: what is left is work,
+not waiting.
 
 ```sh
-./vytoc run examples/42_whatever.vt
+sh tests/run_tests.sh --only 'regex*'   # matching cases, plus what they need
+sh tests/run_tests.sh --list            # every case and its last time
+sh tests/suite/regex.sh                 # one topic file, no runner at all
+./vytoc run examples/42_whatever.vt     # one example
 ```
 
-Save the full suite for the end of a task.
+A **golden** case passes only if its output equals the golden **byte for byte**
+(a missing final newline fails) and it exits 0. A crash is reported by signal
+number, a hang by the timeout (`VYTO_TEST_TIMEOUT`, default 300 s). Error
+goldens must exit exactly 1. A **topic file** prints its own `PASS`/`FAIL`
+lines; it fails on a `FAIL` line, a non-zero exit, a timeout, or **printing no
+verdict at all**, so a file that silently stops testing cannot pass. A failing
+case keeps its output in `tests/tmp/got/` and its scratch in `tests/tmp/case/`.
+`tests/suite/runner.sh` checks every one of these refusals by its *reason*; it
+was fault-injected five ways.
+
+**A topic file must not depend on another, or share a path with one.** They run
+at the same time. Put scratch under `$CASE_TMP`, or a `tests/tmp` path no other
+file uses, and never `rm -rf` a directory other cases build in (delete
+`tests/fixtures/.vyto-cache/<entry>`, not the whole cache). A case that needs
+another's output says so with `needs=` in the plan (`09_prebuilt_so` needs
+`greeter`). Each case runs in its own process group, and what it leaves running
+is killed when it ends.
+
+The runner schedules by the last run's timings (`tests/tmp/.vytotest-times`):
+longest first, and a case occupies its **CPU share** of a slot, so a case that
+spends 20 s on a server's timeout does not hold a slot real work could use.
+
+**A test must never write under `src/`, `lib/` or `runtime/`, or to `vytoc`.**
+`suite_left_sources_alone`, the last check, fails if it happens: a rewrite with
+identical bytes still moves an mtime. (One did for months, and while a cache
+guard keyed on lib/ mtimes existed, every run started cold.) Generate into
+`tests/tmp`.
 
 ### Objects cannot be stale, so do not clear caches to "fix" a build
 
@@ -92,7 +107,13 @@ This replaced mtime rules that **did** serve stale objects (one-second mtimes,
 interrupted builds, `--cc` not in the key), which is why older notes say to run
 `make clean-cache` before regenerating goldens. That is no longer needed. If a
 library edit seems to have no effect, the import is resolving another copy of
-the module. Three regression tests pin the key: `module_key_follows_headers`
+the module. Builds of one entry at the same moment are safe too: generated
+files and the exe are written to a temporary and renamed, and a build compiles
+its misses from a private copy of exactly the text it keyed
+(`concurrent_builds_one_entry`, `object_key_not_poisoned`; the second caught a
+debug build storing a `--release` build's object under its own key). Debug and
+`--release` builds of one entry still link the same default exe path, so two
+run *at the same instant* can run each other's. Three regression tests pin the key: `module_key_follows_headers`
 (a header-only layout change must recompile the dependent),
 `overflow_wrap_release` (`-fwrapv` must reach the module without `--clean`) and
 `shim_restore_fallback` (with `VYTO_OBJ_CACHE=off`, a shim restored with its
