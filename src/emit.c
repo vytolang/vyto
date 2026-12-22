@@ -925,8 +925,13 @@ static char *emit_call(Em *em, Expr *e, bool *fresh) {
             return arena_printf(&g_arena, "vt_arr_bytes(%s)", ex_b(em, a[0]));
         case B_STRBYTES:
             *fresh = true;
-            return arena_printf(&g_arena, "vt_str_new((const char*)vt_arr_data(%s), %s)",
-                                ex_b(em, a[0]), ex_v(em, a[1], NULL));
+            if (e->nargs == 3)
+                return arena_printf(&g_arena, "vt_strbytes(%s, %s, %s, \"%s\", %d)",
+                                    ex_b(em, a[0]), ex_v(em, a[1], NULL), ex_v(em, a[2], NULL),
+                                    c_escape(e->loc.file, strlen(e->loc.file)), e->loc.line);
+            return arena_printf(&g_arena, "vt_strbytes(%s, 0, %s, \"%s\", %d)",
+                                ex_b(em, a[0]), ex_v(em, a[1], NULL),
+                                c_escape(e->loc.file, strlen(e->loc.file)), e->loc.line);
         /* ---- int methods ---- */
         case B_INT_ABS:
             return arena_printf(&g_arena, "vt_int_abs(%s, \"%s\", %d)", ex_b(em, recv),

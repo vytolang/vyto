@@ -527,6 +527,9 @@ void vt_arr_remove_at(VtArray *a, int64_t i, void *out, const char *file, int li
 void vt_arr_extend(VtArray *a, VtArray *o, const char *file, int line);
 VtArray *vt_arr_concat(VtArray *a, VtArray *o, const char *file, int line);
 VtArray *vt_arr_slice(VtArray *a, int64_t lo, int64_t hi, const char *file, int line);
+/* strbytes(b, n) and strbytes(b, lo, hi): the bytes [lo, hi) of a byte[] as a
+   string, NULs kept. Panics on a range outside the array, as slice does. */
+VtString *vt_strbytes(VtArray *a, int64_t lo, int64_t hi, const char *file, int line);
 void vt_arr_fill(VtArray *a, const void *elem, const char *file, int line);
 VtString *vt_arr_join(VtArray *a, VtString *sep, const char *file, int line);
 

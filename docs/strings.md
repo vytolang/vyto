@@ -288,7 +288,7 @@ nothing. That is also what `vyto/intl`'s MessageFormat is for.
 |---|---|---|
 | `bytes(n)` | — | A zeroed `byte[]` of length `n`. |
 | `str(cstr)` | C → Vyto | `strlen` scan; **stops at the first NUL**. |
-| `strbytes(buf, n)` | C → Vyto | Takes exactly `n` bytes from a `byte[]`. **Keeps embedded NULs.** Use this when the length is known. |
+| `strbytes(buf, n)` | C → Vyto | Takes exactly `n` bytes from a `byte[]`. **Keeps embedded NULs.** Use this when the length is known. `strbytes(buf, lo, hi)` takes `[lo, hi)`. Either panics on a range outside `buf`. |
 | `s.cstr()` | Vyto → C | Borrowed `const char*`. Pair it with `s.len` when the callee is length-aware. |
 | `chr(code)` | — | One-byte string from 0–255. `chr(0)` returns `""`. From `vyto/util/text`. |
 | `ord(s, i)` | — | Byte value at `i`, same as `s[i]`. From `vyto/util/text`. |

@@ -42,7 +42,8 @@ instead: `false`, `-1`, `null`, or an empty array.
 |---|---|
 | `str(x): string` | `x` is `int`, `float`, `bool`, or `cstring` — nothing else. |
 | `bytes(n: int): byte[]` | `n` **zeroed** bytes. The sized buffer to hand to C. |
-| `strbytes(b: byte[], n: int): string` | The first `n` bytes, with no `strlen` scan — so it can carry NUL bytes, unlike `str(b as cstring)`. |
+| `strbytes(b: byte[], n: int): string` | The first `n` bytes, with no `strlen` scan — so it can carry NUL bytes, unlike `str(b as cstring)`. Panics if `n` is negative or past `b.len`. |
+| `strbytes(b: byte[], lo: int, hi: int): string` | The bytes `[lo, hi)`, straight from the array with no `slice` in between. Panics on a range outside `b`, as `slice` does. |
 
 ```js
 str(1.0)        // "1"    — %g at 6 significant digits, not shortest-round-trip
@@ -405,6 +406,7 @@ Enums are also iterable: `for (let c in Color)` walks every variant.
 print(s: string)                    panic(s: string)          // never returns
 str(x: int|float|bool|cstring): string
 bytes(n: int): byte[]               strbytes(b: byte[], n: int): string
+                                    strbytes(b: byte[], lo: int, hi: int): string
 readfile(path: string): string      readlines(path: string): string[]
 listdir(path: string): string[]     isdir(path: string): bool
 file_read(path: string): string?    file_lines(path: string): string[]?

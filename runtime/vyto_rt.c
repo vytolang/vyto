@@ -960,6 +960,20 @@ VtString *vt_str_from_float(double v) {
 
 VtString *vt_str_from_bool(bool v) { return vt_str_new(v ? "true" : "false", v ? 4 : 5); }
 
+/* The range is checked. It was not: strbytes(b, n) copied n bytes from b's
+   buffer whatever b's length, so a length past the end read the heap beyond it
+   into the string, and a negative one made a string of negative length. */
+VtString *vt_strbytes(VtArray *a, int64_t lo, int64_t hi, const char *file, int line) {
+    if (!a) vt_panic_c(file, line, "strbytes of null array");
+    if (lo < 0 || hi < lo || hi > a->len) {
+        char buf[96];
+        vt_snprintf(buf, sizeof buf, "strbytes [%lld, %lld) out of bounds (len %lld)",
+                    (long long)lo, (long long)hi, (long long)a->len);
+        vt_panic_c(file, line, buf);
+    }
+    return vt_str_new(a->data + lo, hi - lo);
+}
+
 VtString *vt_str_from_cstr(const char *p) {
     if (!p) return vt_str_new("", 0);
     return vt_str_new(p, (int64_t)strlen(p));
