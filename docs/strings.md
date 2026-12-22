@@ -251,7 +251,9 @@ let s = sb.toString();
 ```
 
 `append`, `appendInt`, `appendFloat` and `appendByte` all return the builder, so
-they chain. `len()`, `clear()`, `toString()` and `cstr()` round it out.
+they chain, as do the range forms: `appendSlice(s, lo, hi)` (part of a string)
+and `appendFrom(other, lo, hi)` (part of another builder), each one copy with
+nothing materialised. `len()`, `clear()`, `toString()` and `cstr()` round it out.
 
 ### Choosing between a template and `fmt()`
 

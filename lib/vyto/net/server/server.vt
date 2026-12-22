@@ -599,11 +599,12 @@ export fn core_count(): int {
     return best;
 }
 
-// One live connection. The buffer lives as long as the connection and is reset
-// between keep-alive requests rather than reallocated — the arena rule from
-// CLAUDE.md, and also a correctness requirement: a pipelined client sends the
-// next request in the same packet as this one.
-// A connection's buffer starts SMALL and grows on demand toward `cap`.
+// One live connection. Between requests it holds no buffer: the reactor lends
+// the connection it is driving a shared receive buffer and output builder
+// (Server.lend_raw, lend_out, settle). A connection gets a buffer of its own
+// only for what outlives a drive -- a request still arriving, a parked
+// streamed head, output the socket would not take -- and that buffer starts
+// SMALL and grows on demand toward `cap`.
 //
 // It used to be allocated at full size — max_request_line + max_header_bytes +
 // 1024, about 41 KB — on every accept. That is fine at a thousand connections
@@ -623,6 +624,10 @@ const SWEEP_INTERVAL_MS: int = 500;
 
 // Bytes requested per read. A short read means the socket is drained.
 const RECV_CHUNK: int = 4096;
+
+// The receive buffer each reactor lends to the connection it is driving (see
+// Server.lend). A request and its body that fit here never allocate.
+const SHARED_RECV_BYTES: int = 16384;
 
 // A LINGERING CLOSE. A connection refused mid-request (431, 413, 400, 417, a
 // sink that said no) still has bytes coming in. Closing a socket with unread
@@ -744,41 +749,50 @@ class Conn {
     // otherwise it is simply lost, which shows up as a truncated body rather
     // than as an error.
     //
-    // Held in a reusable StringBuilder, sent directly from its internal buffer
-    // via trySendRaw. Nothing is materialised as a string per response.
+    // Held in a StringBuilder, sent directly from its internal buffer via
+    // trySendRaw. Nothing is materialised as a string per response.
     //
     // Two earlier attempts were worse. A byte[] copy cost 17.9% on a 900-byte
     // body. A string still forced `out.toString()` — a full copy of headers
-    // plus body on every response. Sending from the builder removes both, and
-    // clear() keeps the capacity, so a connection allocates its output buffer
-    // once and reuses it for every request it ever serves.
+    // plus body on every response. Sending from the builder removes both.
+    //
+    // Usually the reactor's shared builder, lent for one drive; a builder of
+    // the connection's own only while output is still owed (settle).
     out: StringBuilder;
     out_off: int;
     want_write: bool;   // registered for POLL_WRITE
+
+    // Whether `raw` / `out` are the reactor's shared buffers, lent for this
+    // drive only (Server.lend, Server.settle). Between drives a connection
+    // holds its own buffers only for what is still in flight.
+    raw_lent: bool;
+    out_lent: bool;
 
     // A 100-continue interim has been written for the request currently being
     // assembled. drive() re-parses the same bytes every wakeup, so without this
     // a slow body would draw one interim per readable event.
     expect_sent: bool;
 
-    fn init(sock: Socket, L: Limits) {
+    // `no_raw` and `no_out` are the reactor's empty placeholders: an idle
+    // connection holds no buffer of its own.
+    fn init(sock: Socket, L: Limits, no_raw: byte[], no_out: StringBuilder) {
         this.sock = sock;
         // A head, then a buffered body after it in the same buffer: the
         // ceiling is both. It was the head alone once, which turned every
         // body over ~41 KB into a 413 whatever max_body_bytes said.
         this.head_cap = L.max_request_line + L.max_header_bytes + 1024;
         this.cap = this.head_cap + L.max_body_bytes;
-        let n = CONN_INIT_BYTES;
-        if (n > this.cap) { n = this.cap; }
-        this.raw = bytes(n);
+        this.raw = no_raw;
         this.used = 0;
         this.served = 0;
         this.deadline = mono_ms() + L.recv_timeout_ms;
         this.erred = false;
         this.linger_left = 0;
-        this.out = new StringBuilder(1024);
+        this.out = no_out;
         this.out_off = 0;
         this.want_write = false;
+        this.raw_lent = false;
+        this.out_lent = false;
         this.expect_sent = false;
         this.upgrade_cb = null;
         this.file_fd = -1;
@@ -895,8 +909,7 @@ class Conn {
             if (n < 0) { return -1; }           // error
             this.out_off += n;
         }
-        // clear() keeps the capacity — the buffer is allocated once per
-        // connection, not once per response.
+        // clear() keeps the capacity, so the builder is reused, not reallocated.
         this.out.clear();
         this.out_off = 0;
         return 1;
@@ -1008,11 +1021,13 @@ class Conn {
         if (need <= this.raw.len) { return true; }
         if (need > this.cap) { return false; }
         let n = this.raw.len;
+        if (n < CONN_INIT_BYTES) { n = CONN_INIT_BYTES; }
         while (n < need) { n = n * 2; }
         if (n > this.cap) { n = this.cap; }
         let nb = bytes(n);
         for (let i in 0..this.used) { nb[i] = this.raw[i]; }
         this.raw = nb;
+        this.raw_lent = false;      // the copy is this connection's own
         return true;
     }
 }
@@ -1022,7 +1037,7 @@ class Conn {
 // A view over the connection's receive buffer. Nothing here owns a string:
 // `raw` is the buffer and every accessor slices on demand.
 export class ServerRequest {
-    raw: byte[];          // borrowed; owned by the connection
+    raw: byte[];          // borrowed: the connection's, or the reactor's shared one
 
     method_off: int;  method_len: int;
     path_off: int;    path_len: int;
@@ -1162,6 +1177,23 @@ export class ServerRequest {
             if (p.slice(0, eq) == name) { return p.slice(eq + 1, p.len); }
         }
         return "";
+    }
+
+    // Called once the request is served. The bytes it viewed are about to be
+    // reused (the reactor's receive buffer is shared between connections), so
+    // a request kept past its handler reads as empty from here on: no method,
+    // path, header, param or body. Emptying it in place allocates nothing.
+    fn release(empty: byte[]) {
+        this.raw = empty;
+        this.method_off = -1; this.method_len = 0;
+        this.path_off = -1;   this.path_len = 0;
+        this.query_off = -1;  this.query_len = 0;
+        this.target_off = -1; this.target_len = 0;
+        this.norm_path = "";
+        this.hname_off.clear(); this.hname_len.clear();
+        this.hval_off.clear();  this.hval_len.clear();
+        this.body_off = -1;     this.body_len = 0;
+        this.param_names.clear(); this.param_vals.clear();
     }
 
     fn body(): byte[] {
@@ -1539,6 +1571,12 @@ export class Server {
     // free per request. A response is finished (written into its connection's
     // output) before the next one starts, so one buffer serves them all.
     hdr_buf: StringBuilder;
+    // Lent to the connection being driven, and the empty placeholders an idle
+    // connection holds instead (lend, settle).
+    shared_raw: byte[];
+    shared_out: StringBuilder;
+    no_raw: byte[];
+    no_out: StringBuilder;
 
     // Pieces of every response head, built once rather than appended a piece
     // at a time on every request: the status line per code (index = code,
@@ -1622,6 +1660,10 @@ export class Server {
         this.date_cache = "";
         this.date_sec = -1;
         this.hdr_buf = new StringBuilder(256);
+        this.shared_raw = bytes(SHARED_RECV_BYTES);
+        this.shared_out = new StringBuilder(16384);
+        this.no_raw = bytes(0);
+        this.no_out = new StringBuilder(0);
         this.status_lines = [];
         for (let _i in 0..600) { this.status_lines.push(""); }
         this.date_line = "";
@@ -2613,7 +2655,7 @@ export class Server {
                     }
                     c.setNonBlocking(true);
                     c.setNoDelay(true);
-                    rx.slots[cfd] = new Conn(c, this.limits);
+                    rx.slots[cfd] = new Conn(c, this.limits, this.no_raw, this.no_out);
                     rx.live += 1;
                     this.stats.conns_accepted += 1;
                     this.stats.conns_live = rx.live;
@@ -2821,7 +2863,7 @@ export class Server {
         // Ordering matters: this used to sit after the tail handling, which has
         // a `return PUMP_DEAD` in it, so a connection that failed to re-buffer
         // its pipelined tail left the request un-poisoned.
-        req.raw = bytes(0);
+        req.release(this.no_raw);
         req.sink = null;
 
         // Reset. The head is no longer needed, so the buffer goes back to empty
@@ -2852,9 +2894,78 @@ export class Server {
     // has unsent output and needs POLL_WRITE.
     fn drive(cn: Conn, out_blocked: bool[]): bool {
         if (cn.linger_left > 0) { return this.linger_step(cn); }
+        this.lend_raw(cn);
         let alive = this.drive_open(cn, out_blocked);
+        this.settle(cn);
         if (alive || !cn.erred || cn.upgrade_cb != null) { return alive; }
         return this.start_linger(cn);
+    }
+
+    // ---- shared buffers ----------------------------------------------------
+    //
+    // A connection between requests holds no buffer of its own. The reactor
+    // lends the one it is driving a shared receive buffer and a shared output
+    // builder, and settle() takes them back when drive_open returns, copying
+    // out only what has to outlive the drive: bytes of a request not yet
+    // complete, a streamed request's parked head, output the socket would not
+    // take, a streamed response. Each connection used to keep a receive buffer
+    // and an output builder grown to its largest response, about 11 KB a
+    // connection after one 5 KB reply, for as long as it stayed open.
+    //
+    // Safe because drives never nest (one connection at a time, run to
+    // completion) and nothing outside a drive reads or writes the buffers.
+    // A request is a view over the lent buffer, so drive_open points every
+    // served request at an empty array before the buffer is reused.
+
+    // Lend the receive buffer, when this connection holds no bytes.
+    fn lend_raw(cn: Conn) {
+        if (cn.used == 0 && cn.stream_sink == null) {
+            cn.raw = this.shared_raw;
+            cn.raw_lent = true;
+        }
+    }
+
+    // Lend the output builder, when this connection owes no output. Called
+    // once whatever it owed has left: only then may a new response be written.
+    fn lend_out(cn: Conn) {
+        if (cn.out_lent || cn.hasPending()) { return; }
+        this.shared_out.clear();
+        cn.out = this.shared_out;
+        cn.out_off = 0;
+        cn.out_lent = true;
+    }
+
+    // Take both back, keeping copies of whatever is still in flight.
+    fn settle(cn: Conn) {
+        if (cn.raw_lent) {
+            cn.raw_lent = false;
+            if (cn.used > 0) {
+                let own = cn.raw.slice(0, cn.used);
+                // A streamed request's head stays parked for the whole body,
+                // and the request is a view over it.
+                if (cn.stream_req != null) { cn.stream_req.raw = own; }
+                cn.raw = own;
+            } else {
+                cn.raw = this.no_raw;
+            }
+        } else if (cn.used == 0 && cn.stream_sink == null) {
+            cn.raw = this.no_raw;       // its own buffer, drained: let it go
+        }
+        if (cn.out_lent) {
+            cn.out_lent = false;
+            let rem = cn.out.len() - cn.out_off;
+            if (rem > 0 || cn.body_src != null) {
+                let own = new StringBuilder(rem + 64);
+                own.appendFrom(cn.out, cn.out_off, cn.out.len());
+                cn.out = own;
+            } else {
+                cn.out = this.no_out;
+            }
+            cn.out_off = 0;
+        } else if (cn.out_off >= cn.out.len() && cn.body_src == null) {
+            cn.out = this.no_out;       // its own builder, sent: let it go
+            cn.out_off = 0;
+        }
     }
 
     // An error response was sent: refuse the rest of the request.
@@ -2896,6 +3007,7 @@ export class Server {
             if (f < 0) { return false; }
             if (f == 0) { out_blocked[0] = true; return true; }
         }
+        this.lend_out(cn);
 
         // After a streamed body completes, cn.raw may already hold the whole of
         // the next pipelined request. Those bytes are out of the socket, so
@@ -2925,12 +3037,19 @@ export class Server {
                 // A full buffer grows first, by the same doubling and to the
                 // same ceiling as before; one already at its ceiling with
                 // more arriving is the 413 it always was.
-                if (cn.used >= cn.raw.len) {
+                //
+                // The lent buffer may be larger than this connection's
+                // ceiling; the ceiling still bounds what it reads.
+                let room = cn.raw.len;
+                if (room > cn.cap) { room = cn.cap; }
+                if (cn.used >= room) {
                     let want = cn.used + RECV_CHUNK;
                     if (want > cn.cap) { want = cn.cap; }
                     if (want <= cn.used || !cn.reserve(want)) { this.refuse(cn, 413); return false; }
+                    room = cn.raw.len;
+                    if (room > cn.cap) { room = cn.cap; }
                 }
-                let ask = cn.raw.len - cn.used;
+                let ask = room - cn.used;
                 if (ask > RECV_CHUNK) { ask = RECV_CHUNK; }
                 let got = cn.sock.tryRecvInto(cn.raw, cn.used, ask);
                 if (got == -1) { return true; }    // nothing more right now
@@ -3053,6 +3172,9 @@ export class Server {
                 req.body_len = blen;
 
                 let keep = this.serve_request(cn, req);
+                // The buffer is shared between connections: a request kept
+                // past its handler must read empty, never another's bytes.
+                req.release(this.no_raw);
 
                 let consumed = end_out + blen;
                 let leftover = cn.used - consumed;

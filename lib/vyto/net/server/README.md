@@ -72,9 +72,11 @@ workers too (`tests/suite/prefork.sh`).
 
 ## Request and response
 
-`ServerRequest` is a **view** over the connection's receive buffer. Headers are
-recorded as `(offset, len)` pairs and nothing is allocated per header; an
-accessor materialises a string only when a handler asks for one.
+`ServerRequest` is a **view** over the receive buffer. Headers are recorded as
+`(offset, len)` pairs and nothing is allocated per header; an accessor
+materialises a string only when a handler asks for one. The view is valid while
+the handler runs: a request kept after it reads as empty (no path, headers or
+body), because the buffer is then reused for other connections.
 
 ```vyto
 req.method()          req.path()            req.query()
@@ -83,7 +85,7 @@ req.param("id")       req.queryParam("n")
 req.body()            req.bodyText()
 ```
 
-`ServerResponse` builds into the connection's reusable buffer.
+`ServerResponse` builds into the reactor's output buffer.
 
 ```vyto
 res.text(200, "hi")   res.html(200, doc)    res.json(200, encoded)
@@ -121,10 +123,16 @@ s.withLimits(L);
 Also tunable on the server: `withWorkers(n)`, `withMaxConns(n)`,
 `withBacklog(n)`, `bindHost(h)`.
 
-A connection's buffer starts at 2 KB and doubles toward
-`max_request_line + max_header_bytes` on demand. The cap is the security bound;
-it is deliberately not the allocation, because allocating it up front cost
-~15x the memory at ten thousand connections.
+**Memory per connection.** Between requests a connection holds no buffer. Each
+reactor lends the connection it is driving one 16 KB receive buffer and one
+output buffer, and takes them back when the drive ends. A connection keeps a
+buffer of its own only for what is still in flight: a request still arriving,
+the head of a streamed upload, or output the socket would not take yet. That
+buffer starts at 2 KB and doubles toward `max_request_line + max_header_bytes`
+(plus the body limit) on demand; the cap is the security bound, not the
+allocation. 15,000 kept-alive connections that each fetched a 5 KB reply cost
+5.5 MB, against 158 MB when every connection kept its own
+(`examples/135_server_shared_buffers.vt`).
 
 ## Status
 

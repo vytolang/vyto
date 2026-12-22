@@ -1,0 +1,240 @@
+// vyto/net/server — the reactor's shared buffers. A connection between
+// requests holds no receive buffer and no output builder of its own: the
+// reactor lends the one it is driving a shared pair, and keeps a copy for a
+// connection only of what is still in flight. Every case below is one of those
+// copies, checked with another connection using the shared buffers in between:
+//
+//   - a request that arrives in pieces, on two connections at once
+//   - a body split across reads, with a pipelined partial request behind it
+//   - a reply far larger than the socket takes, while the client is not reading
+//   - a request kept past its handler (it must read empty, not another's bytes)
+//   - a streamed upload, whose head stays parked for the whole body
+//   - the 413 and 431 limits, when a connection's ceiling is below the buffer
+//
+// and, last, that idle connections keep no builder of their own.
+import { server, Server, ServerRequest, ServerResponse, BodySink, Limits } from "vyto/net/server";
+import { socket_connect, Socket } from "vyto/net/socket";
+import { StringBuilder, index_of_from } from "vyto/util/text";
+import { obj_live } from "vyto/dev/objstats";
+
+class Client {
+    sock: Socket;
+    got: StringBuilder;
+    closed: bool;
+    fn init(port: int) {
+        this.sock = socket_connect("127.0.0.1", port);
+        this.sock.setNonBlocking(true);
+        this.got = new StringBuilder(4096);
+        this.closed = false;
+    }
+    fn send(s: string) { let _ = this.sock.sendText(s); }
+    fn read() {
+        while (true) {
+            let r = this.sock.tryRecv(65536);
+            if (r.status > 0) { this.got.appendPtr(r.data as rawptr, r.data.len); continue; }
+            if (r.eof()) { this.closed = true; }
+            return;
+        }
+    }
+}
+
+// The complete replies in `all`, each as "STATUS BODY", split by Content-Length.
+fn replies(all: string): string[] {
+    let out: string[] = [];
+    let pos = 0;
+    while (pos < all.len) {
+        let end = index_of_from(all, "\r\n\r\n", pos);
+        if (end < 0) { break; }
+        let clen = 0;
+        for (let ln in all.slice(pos, end).split("\r\n")) {
+            if (ln.to_lower().starts_with("content-length:")) { clen = ln.slice(15, ln.len).trim().to_int(); }
+        }
+        if (end + 4 + clen > all.len) { break; }
+        out.push(all.slice(pos + 9, pos + 12) + " " + all.slice(end + 4, end + 4 + clen));
+        pos = end + 4 + clen;
+    }
+    return out;
+}
+
+// Step the server, reading `c`, until it has `n` complete replies (or closes).
+fn wait_replies(s: Server, c: Client, n: int): string[] {
+    for (let turn in 0..4000) {
+        s.step(1);
+        c.read();
+        let rs = replies(c.got.toString());
+        if (rs.len >= n || c.closed) { return rs; }
+    }
+    return replies(c.got.toString());
+}
+
+fn turns(s: Server, n: int) { for (let i in 0..n) { s.step(1); } }
+
+fn show(rs: string[]) {
+    for (let r in rs) {
+        if (r.len > 60) { print("  " + r.slice(0, 40) + "... (" + str(r.len) + " bytes)"); }
+        else { print("  " + r); }
+    }
+}
+
+class Kept { req: ServerRequest; }
+
+class Uploads { bytes_in: int; }
+
+class Count extends BodySink {
+    into: Uploads;
+    fn init(into: Uploads) { super.init(); this.into = into; }
+    override fn on_chunk(chunk: byte[]): bool { this.into.bytes_in += chunk.len; return true; }
+}
+
+fn main() {
+    let big = "0123456789abcdef";
+    while (big.len < 16 * 1024 * 1024) { big = big + big; }
+    let kept = new Kept();
+    let up = new Uploads();
+
+    let s = server(0).bindHost("127.0.0.1");
+    s.log.timestamps(false);
+    s.get("/who", (req, res) => { res.text(200, req.header("X-Who") + " " + req.query()); });
+    s.post("/echo", (req, res) => { res.text(200, "echo:" + req.bodyText()); });
+    s.get("/big", (req, res) => { res.text(200, big); });
+    let five = big.slice(0, 5000);
+    s.get("/five", (req, res) => { res.text(200, five); });
+    s.get("/keep", (req, res) => { kept.req = req; res.text(200, "kept " + req.header("X-Who")); });
+    s.post("/upload", (req, res) => { res.text(200, req.header("X-Who") + " streamed " + str(up.bytes_in)); });
+    s.withBodySink((req) => {
+        if (req.path() == "/upload") { return new Count(up); }
+        return null;
+    });
+    if (!s.start()) { print("start failed"); return; }
+
+    let a = new Client(s.port);
+    let b = new Client(s.port);
+
+    print("-- requests in pieces, on two connections at once");
+    a.send("GET /who?q=1 HTTP/1.1\r\nHost: x\r\nX-Who: al");
+    b.send("GET /who?q=2 HTTP/1.1\r\nHost: x\r\nX-Who: bo");
+    turns(s, 20);
+    b.send("b\r\n\r\n");
+    show(wait_replies(s, b, 1));
+    a.send("ice\r\n\r\n");
+    show(wait_replies(s, a, 1));
+
+    print("-- a body split across reads, a pipelined partial request behind it");
+    a.got.clear();
+    b.got.clear();
+    a.send("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n012");
+    turns(s, 20);
+    b.send("GET /who?q=3 HTTP/1.1\r\nHost: x\r\nX-Who: carol\r\n\r\n");
+    show(wait_replies(s, b, 1));
+    a.send("3456789GET /who?q=4 HTTP/1.1\r\nHo");
+    turns(s, 20);
+    b.got.clear();
+    b.send("GET /who?q=5 HTTP/1.1\r\nHost: x\r\nX-Who: erin\r\n\r\n");
+    show(wait_replies(s, b, 1));
+    a.send("st: x\r\nX-Who: dave\r\n\r\n");
+    show(wait_replies(s, a, 2));
+
+    print("-- a 16 MB reply the client is not reading");
+    let builders = obj_live("StringBuilder");
+    a.got.clear();
+    a.send("GET /big HTTP/1.1\r\nHost: x\r\n\r\n");
+    turns(s, 50);
+    // The socket took a few MB; the rest waits in a builder of the
+    // connection's own, so the shared one is free for b.
+    print("  waiting in a builder of its own: " + str(obj_live("StringBuilder") - builders == 1));
+    b.got.clear();
+    b.send("GET /who?q=6 HTTP/1.1\r\nHost: x\r\nX-Who: fay\r\n\r\n");
+    show(wait_replies(s, b, 1));
+    let got_big = "";
+    for (let turn in 0..20000) {
+        s.step(1);
+        a.read();
+        if (a.got.len() >= big.len) {
+            let rs = replies(a.got.toString());
+            if (rs.len == 1) { got_big = rs[0]; break; }
+        }
+    }
+    print("  all of it, in order: " + str(got_big == "200 " + big));
+    turns(s, 5);
+    print("  and the builder is gone: " + str(obj_live("StringBuilder") == builders));
+    a.got.clear();
+    a.send("GET /who?q=7 HTTP/1.1\r\nHost: x\r\nX-Who: gus\r\n\r\n");
+    show(wait_replies(s, a, 1));
+
+    print("-- a request kept past its handler");
+    a.got.clear();
+    a.send("GET /keep?q=8 HTTP/1.1\r\nHost: x\r\nX-Who: hal\r\n\r\n");
+    show(wait_replies(s, a, 1));
+    b.got.clear();
+    b.send("GET /who?q=9 HTTP/1.1\r\nHost: x\r\nX-Who: ivy\r\n\r\n");
+    show(wait_replies(s, b, 1));
+    print("  kept request reads: path=\"" + kept.req.path() + "\" X-Who=\""
+          + kept.req.header("X-Who") + "\"");
+
+    print("-- a streamed upload, its head parked while others use the buffer");
+    a.got.clear();
+    let chunk = "abcdefghij";
+    while (chunk.len < 10000) { chunk = chunk + chunk; }
+    chunk = chunk.slice(0, 10000);
+    a.send("POST /upload HTTP/1.1\r\nHost: x\r\nX-Who: jo\r\nContent-Length: 30000\r\n\r\n" + chunk);
+    turns(s, 20);
+    b.got.clear();
+    b.send("GET /who?q=10 HTTP/1.1\r\nHost: x\r\nX-Who: kim-kim-kim-kim\r\n\r\n");
+    show(wait_replies(s, b, 1));
+    a.send(chunk);
+    turns(s, 20);
+    a.send(chunk);
+    show(wait_replies(s, a, 1));
+
+    print("-- idle connections keep no buffer");
+    // Each connection is sent a 5 KB reply and a request split in two, then
+    // left open. Counted from before they connect, so what the server
+    // allocates on accept counts too; each client has one builder of its own
+    // (Client.got), taken off below.
+    let builders0 = obj_live("StringBuilder");
+    let arrays0 = obj_live("array");
+    let idle: Client[] = [];
+    for (let i in 0..20) { idle.push(new Client(s.port)); }
+    turns(s, 5);
+    let answered = 0;
+    for (let i in 0..idle.len) {
+        let c = idle[i];
+        c.send("GET /five HTTP/1.1\r\nHost: x\r\n\r\nGET /who?q=" + str(i) + " HTTP/1.1\r\nHo");
+        turns(s, 3);
+        c.send("st: x\r\nX-Who: n\r\n\r\n");
+        let rs = wait_replies(s, c, 2);
+        if (rs.len == 2 && rs[0] == "200 " + five && rs[1] == "200 n q=" + str(i)) { answered += 1; }
+        c.got.clear();
+    }
+    turns(s, 5);
+    print("  answered " + str(answered) + " of 20");
+    print("  builders held by the server for them: " + str(obj_live("StringBuilder") - builders0 - idle.len));
+    // Less one: the `idle` array itself.
+    print("  arrays held by the server for them: " + str(obj_live("array") - arrays0 - 1));
+
+    a.sock.close();
+    b.sock.close();
+    for (let c in idle) { c.sock.close(); }
+    s.stop();
+    while (s.step(0) >= 0) { }
+
+    print("-- limits below the shared buffer's size");
+    let lim = new Limits();
+    lim.max_body_bytes = 1000;
+    lim.max_header_bytes = 500;
+    let t = server(0).bindHost("127.0.0.1").withLimits(lim);
+    t.log.timestamps(false);
+    t.post("/echo", (req, res) => { res.text(200, "echo:" + req.bodyText()); });
+    if (!t.start()) { print("start failed"); return; }
+    let c1 = new Client(t.port);
+    let body = chunk.slice(0, 5000);
+    c1.send("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n" + body);
+    show(wait_replies(t, c1, 1));
+    let c2 = new Client(t.port);
+    c2.send("POST /echo HTTP/1.1\r\nHost: x\r\nX-Pad: " + chunk.slice(0, 6000) + "\r\nContent-Length: 2\r\n\r\nhi");
+    show(wait_replies(t, c2, 1));
+    c1.sock.close();
+    c2.sock.close();
+    t.stop();
+    while (t.step(0) >= 0) { }
+}
