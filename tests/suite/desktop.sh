@@ -49,9 +49,9 @@ bd=$dk/open; mkdir -p "$bd/bin"
 cp tests/fixtures/desktop/fake_dialog.sh "$bd/bin/xdg-open"
 got=$(cd "$bd" && FAKE_DIR=$(pwd) VYTO_DESKTOP_OPEN=$(pwd)/bin/xdg-open \
       ../../../../vytoc run ../../../../tests/fixtures/desktop_open.vt 2>&1)
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+for _ in $(seq 1 200); do   # 10 s cap
     [ "$(grep -c '^xdg-open:' "$bd/log" 2>/dev/null)" -ge 3 ] && break
-    sleep 0.2
+    sleep 0.05
 done
 want="https: true
 mailto: true

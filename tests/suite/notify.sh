@@ -17,11 +17,18 @@ if command -v dbus-run-session >/dev/null 2>&1 && python3 -c 'from gi.repository
     for nm in plain markup; do
         nd=$(pwd)/tests/tmp/notify_$nm; rm -rf "$nd"; mkdir -p "$nd"
         mk=0; [ "$nm" = markup ] && mk=1
-        FAKE_DIR=$nd FAKE_MARKUP=$mk FAKE_DELAY_MS=400 dbus-run-session -- sh -c '
+        # The server is stopped once its log is as long as the golden, not
+        # after a guessed half second: a loaded machine logs late.
+        FAKE_DIR=$nd FAKE_MARKUP=$mk FAKE_DELAY_MS=400 FAKE_WANT=tests/fixtures/notify_dbus_$nm.expected \
+        dbus-run-session -- sh -c '
             python3 tests/fixtures/desktop/fake_notifyd.py & fp=$!
-            for _ in $(seq 50); do [ -e "$FAKE_DIR/ready" ] && break; sleep 0.1; done
+            for _ in $(seq 200); do [ -e "$FAKE_DIR/ready" ] && break; sleep 0.05; done
             ./tests/tmp/notify_demo > "$FAKE_DIR/out" 2>&1
-            sleep 0.5; kill $fp' >/dev/null 2>&1
+            n=$(wc -l < "$FAKE_WANT")
+            for _ in $(seq 200); do
+                [ "$(cat "$FAKE_DIR/notify.log" 2>/dev/null | wc -l)" -ge "$n" ] && break; sleep 0.05
+            done
+            kill $fp' >/dev/null 2>&1
         if [ "$(cat "$nd/out" 2>/dev/null)" = "$(cat tests/fixtures/notify_demo.expected)" ] &&
            [ "$(cat "$nd/notify.log" 2>/dev/null)" = "$(cat tests/fixtures/notify_dbus_$nm.expected)" ]; then
             echo "PASS notify_dbus_$nm"

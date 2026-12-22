@@ -11,9 +11,12 @@
 # listener standing in for systemd. INVOCATION_ID is stripped: it leaks into
 # whole desktop sessions and must not count as "started by systemd".
 sv=tests/tmp/service; rm -rf "$sv"; mkdir -p "$sv"
+until_exists() {   # until_exists <path>: poll, 10 s cap
+    _i=0; while [ ! -e "$1" ] && [ $_i -lt 200 ]; do sleep 0.05; _i=$((_i + 1)); done
+}
 if ./vytoc build tests/fixtures/service_console.vt -o "$sv/svc" >/dev/null 2>&1; then
-    env -u INVOCATION_ID -u NOTIFY_SOCKET "$sv/svc" > "$sv/plain.txt" 2>&1 &
-    sp=$!; sleep 1; kill -TERM "$sp" 2>/dev/null; wait "$sp"
+    SVC_READY="$sv/plain.ready" env -u INVOCATION_ID -u NOTIFY_SOCKET "$sv/svc" > "$sv/plain.txt" 2>&1 &
+    sp=$!; until_exists "$sv/plain.ready"; kill -TERM "$sp" 2>/dev/null; wait "$sp"
     if [ "$(cat "$sv/plain.txt")" = "service mode: false
 running
 stopped after 1 tick(s), early: true
@@ -31,9 +34,10 @@ try:
 except Exception as e:
     print("ERR", e)
 PY
-    lp=$!; sleep 0.5
-    env -u INVOCATION_ID NOTIFY_SOCKET="$(pwd)/$sv/notify.sock" "$sv/svc" > "$sv/notified.txt" 2>&1 &
-    sp=$!; sleep 1; kill -TERM "$sp" 2>/dev/null; wait "$sp"; wait "$lp"
+    lp=$!; until_exists "$sv/notify.sock"
+    SVC_READY="$sv/notified.ready" env -u INVOCATION_ID NOTIFY_SOCKET="$(pwd)/$sv/notify.sock" \
+        "$sv/svc" > "$sv/notified.txt" 2>&1 &
+    sp=$!; until_exists "$sv/notified.ready"; kill -TERM "$sp" 2>/dev/null; wait "$sp"; wait "$lp"
     if head -1 "$sv/notified.txt" | grep -qx "service mode: true" &&
        [ "$(cat "$sv/notify.txt")" = "READY=1
 STOPPING=1" ]; then

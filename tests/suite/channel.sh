@@ -17,6 +17,10 @@ chf=tests/fixtures/channel
 if ./vytoc build $chf/srv.vt -o "$cd_/srv" >/dev/null 2>&1 &&
    ./vytoc build $chf/cli.vt -o "$cd_/cli" >/dev/null 2>&1; then
     chan_port() { tr -d '\n' < "$VYTO_CHANNEL_DIR/vyto-test/$1.chan" | sed 's/.*"port":\([0-9]*\).*/\1/'; }
+    chan_pid() { tr -d '\n' < "$VYTO_CHANNEL_DIR/vyto-test/$1.chan" 2>/dev/null | sed 's/.*"pid":\([0-9]*\).*/\1/'; }
+    # Poll for a condition instead of sleeping a guess: a sleep is slower when
+    # the machine is idle and wrong when it is loaded. 10 s cap.
+    until_true() { _i=0; until eval "$1"; do [ $_i -ge 200 ] && return 1; sleep 0.05; _i=$((_i + 1)); done; }
     "$cd_/srv" > "$cd_/srv.log" 2>&1 & sp=$!
     i=0; while [ ! -f "$VYTO_CHANNEL_DIR/vyto-test/test.chan" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
     for m in basic push abuse; do
@@ -63,10 +67,15 @@ except OSError: print('refused')" "$port")
     # restart: the client sees offline, a request in flight fails, the stale
     # file is not trusted, and the new port is followed
     "$cd_/cli" watch 7 > "$cd_/watch.txt" 2>&1 & wp=$!
-    sleep 1.5; kill $sp; wait $sp 2>/dev/null
+    # kill the server once the watcher's slow request has reached it, so the
+    # request is in flight when the server goes
+    until_true '[ -e "$VYTO_CHANNEL_DIR/slow.started" ]' || r="the watcher's request never arrived"
+    kill $sp; wait $sp 2>/dev/null
     stale=$("$cd_/cli" probe 2>&1)
     "$cd_/srv" > /dev/null 2>&1 & sp=$!
-    sleep 0.5
+    # the killed server's file stays (that is the stale-file check above), so
+    # wait for the new server to replace it
+    until_true '[ "$(chan_pid test)" = "$sp" ]' || r="the restarted server wrote no discovery file"
     [ "$(chan_port test)" != "$port" ] || r="restart reused the port"
     wait $wp
     if [ "$(cat "$cd_/watch.txt")" = "$(cat $chf/watch.expected)" ]; then echo "PASS channel_restart"; else
@@ -82,7 +91,8 @@ fi
 # when the event script runs out, so they cannot show an idle wait.
 if command -v Xvfb >/dev/null 2>&1 && ./vytoc build $chf/gui_probe.vt -o "$cd_/gui_probe" >/dev/null 2>&1; then
     "$cd_/srv" > /dev/null 2>&1 & sp=$!
-    sleep 0.5
+    i=0; until [ "$(tr -d '\n' < "$VYTO_CHANNEL_DIR/vyto-test/test.chan" 2>/dev/null | sed 's/.*"pid":\([0-9]*\).*/\1/')" = "$sp" ] ||
+        [ $i -ge 200 ]; do sleep 0.05; i=$((i + 1)); done
     Xvfb -displayfd 3 -screen 0 800x600x24 -nolisten tcp 3>"$cd_/dpy" >/dev/null 2>&1 & xp=$!
     i=0; while [ ! -s "$cd_/dpy" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
     got=$(DISPLAY=":$(cat "$cd_/dpy")" timeout 15 "$cd_/gui_probe" 2>&1)
@@ -103,7 +113,11 @@ if command -v Xvfb >/dev/null 2>&1 && ./vytoc build tests/fixtures/wait_fds.vt -
     Xvfb -displayfd 3 -screen 0 640x480x24 -nolisten tcp 3>"$wf_/dpy" >/dev/null 2>&1 & xp=$!
     i=0; while [ ! -s "$wf_/dpy" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
     got=$(DISPLAY=":$(cat "$wf_/dpy")" MODE=idle timeout 15 "$wf_/wait_fds" </dev/null 2>&1)
-    got2=$(sleep 5 | DISPLAY=":$(cat "$wf_/dpy")" MODE=second timeout 15 "$wf_/wait_fds" 2>&1)
+    # stdin must be a pipe that stays open with nothing in it. The writer is
+    # a background sleep, killed after: `sleep 5 | prog` made the shell wait
+    # out all 5 s although prog is done at once.
+    got2=$({ sleep 30 & echo $! > "$wf_/sleeper"; } | DISPLAY=":$(cat "$wf_/dpy")" MODE=second timeout 15 "$wf_/wait_fds" 2>&1)
+    kill "$(cat "$wf_/sleeper")" 2>/dev/null
     kill $xp 2>/dev/null; wait $xp 2>/dev/null
     if [ "$got" = "idle wait lasts its timeout: true" ] && [ "$got2" = "second fd watched: true" ]; then
         echo "PASS wait_fds"

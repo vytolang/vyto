@@ -42,10 +42,23 @@ if ./vytoc build tests/fixtures/reactor_eintr.vt \
         -o tests/tmp/reactor_eintr >/dev/null 2>&1; then
     tests/tmp/reactor_eintr > tests/tmp/reactor_eintr.out 2>&1 &
     eintr_pid=$!
-    # Let it reach run() and block. The guard timer is 10s, so this is ample.
-    sleep 2
+    # Each signal must land while the loop is asleep in epoll_wait, and early
+    # enough that the handler exists (a SIGUSR1 before it kills the process).
+    # /proc/PID/wchan names the kernel function the process sleeps in, so wait
+    # for ep_poll rather than guessing with a sleep. A kernel that hides wchan
+    # reads "0": then fall back to the guess (the guard timer is 10 s).
+    asleep_in_epoll() {
+        _i=0
+        while [ $_i -lt 200 ]; do
+            _w=$(cat "/proc/$1/wchan" 2>/dev/null)
+            case "$_w" in *ep_poll*) return 0 ;; ""|0) sleep "$2"; return 0 ;; esac
+            sleep 0.05; _i=$((_i + 1))
+        done
+    }
+    asleep_in_epoll "$eintr_pid" 2
     kill -USR1 "$eintr_pid" 2>/dev/null
-    sleep 1
+    sleep 0.1   # the first wakeup and back to sleep, before wchan is asked again
+    asleep_in_epoll "$eintr_pid" 1
     kill -USR1 "$eintr_pid" 2>/dev/null
     wait "$eintr_pid" 2>/dev/null
     got=$(cat tests/tmp/reactor_eintr.out 2>/dev/null)

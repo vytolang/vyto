@@ -42,7 +42,9 @@ if [ $os_ok = 1 ]; then
     os_pid=$!
     for _ in $(seq 1 500); do [ -e "$os_dir/go.ready" ] && break; sleep 0.02; done
     kill -USR1 $os_pid 2>/dev/null
-    sleep 0.2
+    # release it once the table is out (stderr is unbuffered), not after a
+    # guess: a loaded machine could let it see "go" and exit first
+    for _ in $(seq 1 200); do grep -Eq '^  Left +1 +1 +0$' "$os_dir/usr1.err" && break; sleep 0.05; done
     touch "$os_dir/go"
     wait $os_pid || { os_ok=0; os_why="$os_why SIGUSR1 run exited non-zero;"; }
     grep -q '^vyto objects (SIGUSR1):$' "$os_dir/usr1.err" &&
