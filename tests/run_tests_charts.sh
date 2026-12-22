@@ -37,18 +37,25 @@ fi
 mkdir -p tests/ui/.vyto-cache
 touch "$ui_stamp"
 
+# Parallel, like the UI section of tests/run_tests.sh: each case has its own
+# entry-file cache and its own .events/.expected, so workers share nothing.
+# These used to run one at a time, which made them the slowest runner per case.
+mkdir -p tests/tmp
+. tests/lib_par.sh
+d=$(par_begin uichart)
+: > "$d/.queue"
 for src in tests/ui/*_chart_*.vt; do
     [ -f "$src" ] || continue
-    name=$(basename "$src" .vt)
-    got=$(VS_HEADLESS=1 VS_EVENTS="tests/ui/$name.events" ./vytoc run "$src" 2>&1)
-    if [ "$got" = "$(cat "tests/ui/$name.expected")" ]; then
-        echo "PASS ui_$name"
-    else
-        echo "FAIL ui_$name"
-        echo "--- expected ---"; cat "tests/ui/$name.expected"
-        echo "--- got ---"; printf '%s\n' "$got"
-        fail=1
-    fi
+    basename "$src" .vt >> "$d/.queue"
 done
+par_run uichart <<'WORKER'
+#!/bin/sh
+. tests/lib_par.sh
+name="$1"
+golden_check "ui_$name" "tests/ui/$name.expected" uichart -- \
+    env VS_HEADLESS=1 VS_EVENTS="tests/ui/$name.events" ./vytoc run "tests/ui/$name.vt" \
+    > "tests/tmp/par_uichart/$name"
+WORKER
+par_finish uichart
 
 exit $fail

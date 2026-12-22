@@ -10,10 +10,62 @@ fail=0
 # runs earlier) writes an events file into it.
 mkdir -p tests/tmp
 
+# Stamped first so suite_left_sources_alone (the last check) can tell whether
+# this run moved the mtime of anything a cache decision reads.
+src_stamp=tests/tmp/.suite-start
+touch "$src_stamp"
+
 # Parallel section runner: par_begin / par_run / par_finish, plus TEST_JOBS.
 # Extracted so tests/run_tests_dev.sh can use the same helpers rather than
 # forking them — the xargs -d '\n' detail in there is easy to lose in a copy.
 . tests/lib_par.sh
+
+# --- golden_check refuses what it exists to refuse ---
+#
+# Every parallel section scores through golden_check, so a regression in it
+# would turn the whole suite green at once. Each case below is a way a broken
+# program used to pass, played by a shell one-liner (no compile; ~3 s total).
+# The reason is asserted, not just the FAIL: a check that fails for the wrong
+# reason would still pass with the real guard deleted.
+#
+# Only the hang gets a short limit. On Ubuntu a crashing process is piped to
+# apport (kernel.core_pattern) and takes ~1.2 s to die even with ulimit -c 0,
+# so a 1 s limit scores the segfault as a timeout — measured, not guessed.
+gc_dir=tests/tmp/gc_selftest; rm -rf "$gc_dir"; mkdir -p "$gc_dir"
+printf 'hello\n' > "$gc_dir/golden"
+gc_fail=""; gc_limit=20
+gc_expect() {   # gc_expect <label> <PASS, or a substring of the FAIL reason> -- cmd...
+    _l=$1; _w=$2; shift 3
+    _v=$(GOLDEN_TIMEOUT=$gc_limit golden_check "gc_$_l" "$gc_dir/golden" gc_selftest -- "$@" | head -1)
+    case "$_v" in
+        "PASS gc_$_l") [ "$_w" = PASS ] || gc_fail="$gc_fail $_l" ;;
+        "FAIL gc_$_l ("*"$_w"*) [ "$_w" != PASS ] || gc_fail="$gc_fail $_l" ;;
+        *) gc_fail="$gc_fail $_l" ;;
+    esac
+}
+gc_expect exact    PASS                      -- printf 'hello\n'
+gc_expect crash    "killed by signal 11"     -- sh -c 'printf "hello\n"; kill -SEGV $$'
+# The signal cases pin the REASON. They cannot prove the status check is live on
+# their own: under dash, a command killed by a signal gets "Segmentation fault" /
+# "Terminated" written into its redirected stderr — so into the capture — and
+# timeout adds "dumped core" when apport takes one. bash does neither, so on a
+# bash /bin/sh only the status catches them. `status` below is the case that
+# isolates the status check: correct output, exit 3, no message from anyone.
+gc_expect killed   "killed by signal 15"     -- sh -c 'printf "hello\n"; kill -TERM $$'
+gc_expect status   "exited with status 3"    -- sh -c 'printf "hello\n"; exit 3'
+gc_expect no_nl    "trailing newlines"       -- printf 'hello'
+gc_expect extra_nl "trailing newlines"       -- printf 'hello\n\n'
+gc_limit=1
+gc_expect hang     "timed out"               -- sh -c 'printf "hello\n"; exec sleep 30'
+gc_limit=20
+gc_expect differs  "differs from the golden" -- printf 'goodbye\n'
+if [ -z "$gc_fail" ]; then
+    echo "PASS golden_check_selftest"
+else
+    echo "FAIL golden_check_selftest (wrong verdict for:$gc_fail)"
+    fail=1
+fi
+rm -rf "$gc_dir" tests/tmp/got/gc_selftest
 
 # --- prepare the greeter package: prebuilt .so + vytobind-generated binding ---
 triple=linux-x64   # matches vyto_triple() on this CI/dev box
@@ -23,13 +75,19 @@ if [ ! -f "$so" ] || [ examples/greeter/csrc/greeter.c -nt "$so" ]; then
     cc -shared -fPIC -O2 -Wl,-soname,libgreeter.so \
        -o "$so" examples/greeter/csrc/greeter.c || exit 1
 fi
+# Generated into tests/tmp and copied over only when it changed: the example
+# needs examples/greeter/greeter.vt (gitignored, a build output), but a rewrite
+# with identical bytes still bumps its mtime, and the suite must not move the
+# mtime of anything a cache decision reads. See the UI cache wipe below.
 ./vytobind examples/greeter/csrc/greeter.h \
-    --filter 'greeter_*' --filter 'GREET*' > examples/greeter/greeter.vt || exit 1
-if diff -u tests/greeter.vt.expected examples/greeter/greeter.vt >/dev/null 2>&1; then
+    --filter 'greeter_*' --filter 'GREET*' > tests/tmp/greeter.vt || exit 1
+cmp -s tests/tmp/greeter.vt examples/greeter/greeter.vt ||
+    cp tests/tmp/greeter.vt examples/greeter/greeter.vt || exit 1
+if cmp -s tests/greeter.vt.expected tests/tmp/greeter.vt; then
     echo "PASS vytobind_greeter"
 else
     echo "FAIL vytobind_greeter (binding differs from tests/greeter.vt.expected)"
-    diff -u tests/greeter.vt.expected examples/greeter/greeter.vt | head -40
+    diff -u tests/greeter.vt.expected tests/tmp/greeter.vt | head -40
     fail=1
 fi
 
@@ -175,12 +233,15 @@ fi
 rm -rf "$sb_dir"
 
 # --- cbwrap package binding (fn-pointer params must map to rawptr) ---
-./vytobind examples/cbwrap/native/src/cbwrap.h --filter 'cb_*' > examples/cbwrap/cbwrap.vt || exit 1
-if diff -u tests/cbwrap.vt.expected examples/cbwrap/cbwrap.vt >/dev/null 2>&1; then
+# Same shape as the greeter: generate aside, copy over only on a change.
+./vytobind examples/cbwrap/native/src/cbwrap.h --filter 'cb_*' > tests/tmp/cbwrap.vt || exit 1
+cmp -s tests/tmp/cbwrap.vt examples/cbwrap/cbwrap.vt ||
+    cp tests/tmp/cbwrap.vt examples/cbwrap/cbwrap.vt || exit 1
+if cmp -s tests/cbwrap.vt.expected tests/tmp/cbwrap.vt; then
     echo "PASS vytobind_cbwrap"
 else
     echo "FAIL vytobind_cbwrap"
-    diff -u tests/cbwrap.vt.expected examples/cbwrap/cbwrap.vt | head -20
+    diff -u tests/cbwrap.vt.expected tests/tmp/cbwrap.vt | head -20
     fail=1
 fi
 
@@ -1303,14 +1364,10 @@ for src in examples/[0-9]*.vt; do
 done
 par_run examples <<'WORKER'
 #!/bin/sh
-src="$1"; name=$(basename "$src" .vt); out="tests/tmp/par_examples/$name"
-got=$(./vytoc run "$src" 2>&1)
-if [ "$got" = "$(cat "examples/$name.expected")" ]; then
-    echo "PASS $name" > "$out"
-else
-    { echo "FAIL $name"; echo "--- expected ---"; cat "examples/$name.expected"
-      echo "--- got ---"; printf '%s\n' "$got"; } > "$out"
-fi
+. tests/lib_par.sh
+src="$1"; name=$(basename "$src" .vt)
+golden_check "$name" "examples/$name.expected" examples -- \
+    ./vytoc run "$src" > "tests/tmp/par_examples/$name"
 WORKER
 par_finish examples
 
@@ -1327,15 +1384,24 @@ for src in tests/errors/*.vt; do
 done
 par_run errors <<'WORKER'
 #!/bin/sh
+. tests/lib_par.sh
 src="$1"; name=$(basename "$src" .vt)
 expected="tests/errors/$name.expected-error"; out="tests/tmp/par_errors/$name"
+mkdir -p tests/tmp/got/errors; log="tests/tmp/got/errors/$name"
+# The status matters as much as the message: fatal() exits 1, so anything else
+# is a crash in the checker (a signal), a hang (124/137) or a build that went
+# through (0) — and any of those can still have printed the right first line.
+timeout --foreground -k 10 "$GOLDEN_TIMEOUT" ./vytoc build "$src" > "$log" 2>&1
+rc=$?
 # first diagnostic line, with the file:line prefix stripped for portability
-got=$(./vytoc build "$src" 2>&1 | sed -n '1p' | sed 's/^[^ ]*: error:/error:/')
-if [ "$got" = "$(cat "$expected")" ]; then
-    echo "PASS err_$name" > "$out"
+got=$(sed -n '1p' "$log" | sed 's/^[^ ]*: error:/error:/')
+if [ "$rc" -eq 1 ] && [ "$got" = "$(cat "$expected")" ]; then
+    echo "PASS err_$name" > "$out"; rm -f "$log"
 else
-    { echo "FAIL err_$name"; echo "  expected: $(cat "$expected")"
-      echo "  got:      $got"; } > "$out"
+    { echo "FAIL err_$name (vytoc build exited with status $rc; want 1)"
+      echo "  expected: $(cat "$expected")"
+      echo "  got:      $got"
+      echo "  output kept at $log"; } > "$out"
 fi
 WORKER
 par_finish errors
@@ -2758,16 +2824,28 @@ else
 fi
 
 # --- vyto/surface binding: regenerate with vytobind, golden-check ---
+#
+# Generated into tests/tmp, never into lib/. This used to write
+# lib/vyto/surface/vsurf.vt in place — identical bytes, new mtime — a few
+# sections before the UI cache guard below, which wipes tests/ui/.vyto-cache
+# when anything under lib/ is newer than its stamp. So every run started the UI
+# section cold: measured at ~80 s of a 244 s run, on a tree where nothing had
+# changed. The checked-in copy is now compared instead of overwritten, and
+# suite_left_sources_alone at the end of this file catches a regression.
 ./vytobind lib/vyto/surface/native/src/vsurf.h \
     --lib X11@linux --lib dl@linux --lib X11@macos \
     --lib gdi32@windows --lib user32@windows --lib imm32@windows \
-    --filter 'vs_*' --filter 'VS_*' > lib/vyto/surface/vsurf.vt || exit 1
-if diff -u tests/vsurf.vt.expected lib/vyto/surface/vsurf.vt >/dev/null 2>&1; then
-    echo "PASS vytobind_vsurf"
-else
-    echo "FAIL vytobind_vsurf"
-    diff -u tests/vsurf.vt.expected lib/vyto/surface/vsurf.vt | head -30
+    --filter 'vs_*' --filter 'VS_*' > tests/tmp/vsurf.vt || exit 1
+if ! cmp -s tests/vsurf.vt.expected tests/tmp/vsurf.vt; then
+    echo "FAIL vytobind_vsurf (binding differs from tests/vsurf.vt.expected)"
+    diff -u tests/vsurf.vt.expected tests/tmp/vsurf.vt | head -30
     fail=1
+elif ! cmp -s tests/tmp/vsurf.vt lib/vyto/surface/vsurf.vt; then
+    echo "FAIL vytobind_vsurf (lib/vyto/surface/vsurf.vt is not the vytobind output;"
+    echo "  the fresh one is tests/tmp/vsurf.vt — copy it over the checked-in file)"
+    fail=1
+else
+    echo "PASS vytobind_vsurf"
 fi
 
 # --- vyto/hw property fixtures: machine-independent shape checks ---------------
@@ -2878,14 +2956,11 @@ for src in tests/ui/[0-9]*.vt; do
 done
 par_run ui <<'WORKER'
 #!/bin/sh
-name="$1"; out="tests/tmp/par_ui/$name"
-got=$(VS_HEADLESS=1 VS_EVENTS="tests/ui/$name.events" ./vytoc run "tests/ui/$name.vt" 2>&1)
-if [ "$got" = "$(cat "tests/ui/$name.expected")" ]; then
-    echo "PASS ui_$name" > "$out"
-else
-    { echo "FAIL ui_$name"; echo "--- expected ---"; cat "tests/ui/$name.expected"
-      echo "--- got ---"; printf '%s\n' "$got"; } > "$out"
-fi
+. tests/lib_par.sh
+name="$1"
+golden_check "ui_$name" "tests/ui/$name.expected" ui -- \
+    env VS_HEADLESS=1 VS_EVENTS="tests/ui/$name.events" ./vytoc run "tests/ui/$name.vt" \
+    > "tests/tmp/par_ui/$name"
 WORKER
 par_finish ui
 
@@ -2896,14 +2971,11 @@ for name in textarea menu gallery scale spring disabled motion layout_anim trans
 done
 par_run uinamed <<'WORKER'
 #!/bin/sh
-name="$1"; out="tests/tmp/par_uinamed/$name"
-got=$(VS_HEADLESS=1 VS_EVENTS="tests/ui/$name.events" ./vytoc run "tests/ui/$name.vt" 2>&1)
-if [ "$got" = "$(cat "tests/ui/$name.expected")" ]; then
-    echo "PASS ui_$name" > "$out"
-else
-    { echo "FAIL ui_$name"; echo "--- expected ---"; cat "tests/ui/$name.expected"
-      echo "--- got ---"; printf '%s\n' "$got"; } > "$out"
-fi
+. tests/lib_par.sh
+name="$1"
+golden_check "ui_$name" "tests/ui/$name.expected" uinamed -- \
+    env VS_HEADLESS=1 VS_EVENTS="tests/ui/$name.events" ./vytoc run "tests/ui/$name.vt" \
+    > "tests/tmp/par_uinamed/$name"
 WORKER
 par_finish uinamed
 
@@ -2924,17 +2996,14 @@ for src in tests/ui/snap_*.vt; do
 done
 par_run uisnap <<'WORKER'
 #!/bin/sh
+. tests/lib_par.sh
 name="$1"; src="tests/ui/$name.vt"; out="tests/tmp/par_uisnap/$name"
-got=$(VS_HEADLESS=1 VS_EVENTS="tests/ui/$name.events" ./vytoc run "$src" 2>&1)
-if [ "$got" = "$(cat "tests/ui/$name.expected")" ]; then
-    echo "PASS ui_$name" > "$out"
-else
+if ! golden_check "ui_$name" "tests/ui/$name.expected" uisnap -- \
+        env VS_HEADLESS=1 VS_EVENTS="tests/ui/$name.events" ./vytoc run "$src" > "$out"; then
     rm -rf "tests/tmp/snap/$name"; mkdir -p "tests/tmp/snap/$name"
-    VS_HEADLESS=1 VS_EVENTS="tests/ui/$name.events" \
-        VYTO_SNAP_DIR="tests/tmp/snap/$name" ./vytoc run "$src" >/dev/null 2>&1
-    { echo "FAIL ui_$name"; echo "--- expected ---"; cat "tests/ui/$name.expected"
-      echo "--- got ---"; printf '%s\n' "$got"
-      echo "--- frames written to tests/tmp/snap/$name ---"; } > "$out"
+    VS_HEADLESS=1 VS_EVENTS="tests/ui/$name.events" VYTO_SNAP_DIR="tests/tmp/snap/$name" \
+        timeout --foreground -k 10 "$GOLDEN_TIMEOUT" ./vytoc run "$src" >/dev/null 2>&1
+    echo "  frames written to tests/tmp/snap/$name" >> "$out"
 fi
 WORKER
 par_finish uisnap
@@ -3151,6 +3220,28 @@ if [ -f "examples/.vyto-cache/09_prebuilt_so/libgreeter.so" ]; then
     echo "PASS so_deployed_next_to_exe"
 else
     echo "FAIL so_deployed_next_to_exe"
+    fail=1
+fi
+
+# --- the suite must not write to its own inputs ---
+#
+# The UI cache guard wipes tests/ui/.vyto-cache whenever anything under src,
+# lib, runtime or the vytoc binary is newer than its stamp. A test that writes
+# there — even identical bytes — therefore makes every later run start the UI
+# section cold, and silently: everything still passes, only slower. That is
+# exactly what the vsurf binding check did for months. Anything a test needs to
+# generate belongs in tests/tmp.
+#
+# Editing a source file while the suite runs trips this too; the message says
+# so rather than pretending to know which happened.
+touched=$(find src lib runtime vytoc -name .vyto-cache -prune -o \
+               -newer "$src_stamp" -type f -print 2>/dev/null | head -10)
+if [ -z "$touched" ]; then
+    echo "PASS suite_left_sources_alone"
+else
+    echo "FAIL suite_left_sources_alone (written during the run — by a test, or by"
+    echo "  an edit made meanwhile; a test must write to tests/tmp instead):"
+    printf '%s\n' "$touched" | sed 's/^/    /'
     fail=1
 fi
 

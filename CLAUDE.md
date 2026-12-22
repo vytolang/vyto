@@ -51,6 +51,24 @@ refusal *reason*, not merely that the command failed, because fault injection
 showed an exit-status-only check passed with validation stubbed out entirely.
 Anything touching `safety.vt` needs this target, not `make test`.
 
+### How a golden is scored
+
+Every parallel case (examples, UI, snapshots, charts, mobile) goes through
+`golden_check` in `tests/lib_par.sh`: output is compared **byte for byte** (a
+missing final newline fails), the exit status must be 0, a signal is reported
+by number, and each case runs under a timeout (`VYTO_TEST_TIMEOUT`, default
+300 s, which covers the build). A failing case's output is kept at
+`tests/tmp/got/<section>/<name>`. Error goldens must exit exactly 1.
+`golden_check_selftest`, first in the suite, proves each refusal still fires.
+The ~100 inline cases elsewhere in `run_tests.sh` still use the old
+`got=$(...)` capture, which strips trailing newlines and ignores the status.
+
+**A test must never write under `src/`, `lib/` or `runtime/`, or to `vytoc`.**
+The UI section wipes its cache when any of those is newer than its stamp, so a
+test that rewrites one — even with identical bytes — silently makes every later
+run start cold. One did, for months (~80 s a run). `suite_left_sources_alone`,
+the last check, fails if it happens. Generate into `tests/tmp`.
+
 `make test` runs all 108 examples and is slow. While iterating, build and run
 the single example you care about directly:
 
