@@ -16,7 +16,10 @@
 //
 // A ROW OWNS ITS CELLS. The pointer sqlite3_column_text returns is invalidated
 // by the very next step(), reset() or finalize(), so every cell is copied into
-// Vyto storage before control returns here. A Row may therefore outlive its
+// Vyto storage before control returns here. The direct column readers
+// (columnText, appendText) are the one place that pointer crosses into Vyto,
+// and each copies from it — str(), or appendPtr into the caller's builder —
+// before it returns: no Vyto value ever holds it. A Row may therefore outlive its
 // statement, its connection, and the whole Db — which is what makes
 // `db.all(...)` safe to hand around, and what makes a Cursor the only object
 // with a lifetime worth thinking about.
@@ -35,6 +38,7 @@ import { Dialect, SqliteDialect, sqliteDialect } from "vyto/db/dialect";
 import { Driver, Conn, Stmt, STEP_ROW, STEP_DONE, STEP_ERR,
          DBERR_NONE, DBERR_OPEN, DBERR_SQL, DBERR_CLOSED,
          DBERR_MISUSE } from "vyto/db/driver";
+import { StringBuilder } from "vyto/util/text";
 
 extern "C" {
     fn vdb_open(path: cstring, readonly: i32, create: i32): rawptr;
@@ -54,6 +58,8 @@ extern "C" {
     fn vdb_column_double(st: rawptr, i: i32): f64;
     fn vdb_column_bytes(st: rawptr, i: i32): i64;
     fn vdb_column_copy(st: rawptr, i: i32, out: cstring, cap: i64): i64;
+    fn vdb_column_text(st: rawptr, i: i32): cstring;
+    fn vdb_column_text_len(st: rawptr, i: i32): i64;
     fn vdb_column_name(st: rawptr, i: i32, out: cstring, cap: i64): i64;
     fn vdb_errcode(db: rawptr): i32;
     fn vdb_errmsg(db: rawptr, out: cstring, cap: i64): i64;
@@ -179,6 +185,61 @@ export class SqliteStmt extends Stmt {
         // strbytes, not str(): a TEXT column may contain an embedded NUL, and
         // a strlen scan would truncate the value there.
         return dbText(strbytes(buf, got));
+    }
+
+    // The direct readers. Each asks the cell's type first, so it answers exactly
+    // as columnValue(i) would (driver.vt), then reads without a Value.
+    override fn columnInt(i: int): int {
+        if (this.h == null) { return 0; }
+        let t = vdb_column_type(this.h, i as i32) as int;
+        if (t == DB_INT) { return vdb_column_int(this.h, i as i32) as int; }
+        if (t == DB_FLOAT) { return vdb_column_double(this.h, i as i32) as int; }
+        return 0;
+    }
+
+    override fn columnFloat(i: int): float {
+        if (this.h == null) { return 0.0; }
+        let t = vdb_column_type(this.h, i as i32) as int;
+        if (t == DB_FLOAT) { return vdb_column_double(this.h, i as i32); }
+        if (t == DB_INT) { return vdb_column_int(this.h, i as i32) as float; }
+        return 0.0;
+    }
+
+    override fn columnIsNull(i: int): bool {
+        if (this.h == null) { return true; }
+        return vdb_column_type(this.h, i as i32) as int == DB_NULL;
+    }
+
+    // One copy, by str(): SQLite's text is NUL-terminated. A value with an
+    // embedded NUL is the exception str() would truncate, caught by comparing
+    // lengths and read the copying way instead.
+    override fn columnText(i: int): string {
+        if (this.h == null) { return ""; }
+        let t = vdb_column_type(this.h, i as i32) as int;
+        if (t == DB_TEXT) {
+            let p = vdb_column_text(this.h, i as i32);
+            let n = vdb_column_text_len(this.h, i as i32) as int;
+            let s = str(p);
+            if (s.len == n) { return s; }
+            return this.columnValue(i).asString();
+        }
+        if (t == DB_INT) { return str(vdb_column_int(this.h, i as i32) as int); }
+        if (t == DB_FLOAT) { return str(vdb_column_double(this.h, i as i32)); }
+        return "";
+    }
+
+    // No string at all for text: the bytes go from SQLite's buffer into sb.
+    override fn appendText(i: int, sb: StringBuilder) {
+        if (this.h == null) { return; }
+        let t = vdb_column_type(this.h, i as i32) as int;
+        if (t == DB_TEXT) {
+            let p = vdb_column_text(this.h, i as i32);
+            let n = vdb_column_text_len(this.h, i as i32) as int;
+            sb.appendPtr(p as rawptr, n);
+            return;
+        }
+        if (t == DB_INT) { sb.append(str(vdb_column_int(this.h, i as i32) as int)); return; }
+        if (t == DB_FLOAT) { sb.append(str(vdb_column_double(this.h, i as i32))); }
     }
 
     override fn reset() {

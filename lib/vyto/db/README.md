@@ -269,12 +269,46 @@ into a hash would be attacking the wrong 5%.
 ```vyto
 let cn = db.conn();
 let st = cn.prepare("SELECT uid FROM events");
-while (st.step() == STEP_ROW) { total += st.columnValue(0).asInt(); }
+while (st.step() == STEP_ROW) { total += st.columnInt(0); }
 cn.release(st);                      // hand it back; do not finalize it yourself
 ```
 
-That is roughly twice the throughput and no per-row garbage. Everywhere else,
-7M rows/s is not slow, and `Cursor` reads better.
+That is roughly twice the throughput. Everywhere else, 7M rows/s is not slow,
+and `Cursor` reads better.
+
+**Reading a cell without a `Value`.** `columnValue(i)` still builds a `Value`
+per cell, and a text cell copies its bytes twice on the way (a buffer, then the
+string). The direct readers skip that:
+
+| Reader | Gives | Allocates |
+|---|---|---|
+| `columnInt(i)`, `columnFloat(i)`, `columnIsNull(i)` | the number, or whether it is NULL | nothing |
+| `columnText(i)` | the text | one string |
+| `appendText(i, sb)` | the text, appended to a `StringBuilder` | nothing: SQLite's bytes are copied straight into `sb` |
+
+Each answers exactly what `columnValue(i).asInt()` / `asFloat()` / `asString()`
+/ `isNull()` would: text is never parsed into a number, and NULL and a blob read
+as `""`. A driver that does not override them (Postgres and MySQL, for now)
+answers through `columnValue`, so they are always safe to call. They read the
+current row, so call them after `step()` returns `STEP_ROW`; what they return is
+a copy and outlives the next `step()`. `examples/129_db_columns.vt` checks all of
+this, cell by cell, against `columnValue`.
+
+`appendText` is the one to use when a column goes into a response being built:
+
+```vyto
+sb.append("{\"id\":").appendInt(st.columnInt(0)).append(",\"at\":\"");
+st.appendText(1, sb);               // a timestamp: never needs escaping
+sb.append("\",\"name\":");
+json_quote_into(sb, st.columnText(2));  // user text: vyto/util/json escapes it
+sb.append("}");
+```
+
+Measured on a JSON API that renders 20 rows of five columns per request
+(2026-12-22): its per-request CPU fell about 8% against `columnValue`, and the
+rows' JSON went from 17 µs to 11 µs. One caveat that is not theirs: a text
+cell with an embedded NUL byte goes into the builder whole, but
+`StringBuilder.toString()` stops at the NUL (vyto/util/text documents this).
 
 ### `db.exec(insert(...))` re-renders the SQL on every call
 
@@ -601,6 +635,14 @@ reverse of column order, a stored generated column sitting *between* two
 ordinary ones, an implicit foreign-key target, a partial index, a `DESC` index
 column, `WITHOUT ROWID` and `STRICT` tables, and a table called `odd-name` that
 `quoteIdent` would abort on.
+
+`examples/129_db_columns.vt` — the direct readers, in the golden suite. Every
+cell of every storage class is read both ways and compared with `columnValue`,
+including `'12abc'` (must read as 0, not 12), Unicode, an embedded NUL and an
+empty string; then a copy that outlives the next `step()`, a driver that
+overrides none of them, and a finalized statement. Fault-injected: dropping the
+embedded-NUL fallback, or letting SQLite convert text to a number, each fails
+it.
 
 `tests/unit/sqlite_backup.vt` (`make test-dev`) — 17 assertions on the online
 backup: a stepped copy, a write between steps (the copy restarts and holds it),

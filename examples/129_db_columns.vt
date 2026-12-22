@@ -1,0 +1,109 @@
+// vyto/db — reading a cell without a Value: columnInt, columnFloat,
+// columnText, columnIsNull and appendText on a prepared statement.
+//
+// The rule they must keep: each answers exactly what columnValue(i) would
+// through asInt/asFloat/asString/isNull. So every cell below is read both ways
+// and compared, over every SQLite storage class and the awkward texts (a
+// number-looking one, Unicode, an embedded NUL, empty). Then the two lifetime
+// promises: what they return outlives the next step(), and a driver that
+// overrides none of them still answers through columnValue.
+import { Db, Stmt, Value, STEP_ROW, dbInt, dbText, dbNull } from "vyto/db";
+import { sqliteMemory } from "vyto/db/sqlite";
+import { StringBuilder } from "vyto/util/text";
+
+fn show(s: string): string {
+    let out = new StringBuilder(s.len + 8);
+    let i = 0;
+    while (i < s.len) {
+        let c = s[i];
+        if (c == 0) { out.append("\\0"); } else { out.appendByte(c); }
+        i += 1;
+    }
+    return "'" + out.toString() + "'";
+}
+
+fn has_nul(s: string): bool {
+    let i = 0;
+    while (i < s.len) {
+        if (s[i] == 0) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// Every reader against columnValue, for one cell.
+fn check(st: Stmt, i: int, label: string) {
+    let v = st.columnValue(i);
+    let sb = new StringBuilder(16);
+    sb.append("[");
+    st.appendText(i, sb);
+    sb.append("]");
+    // appendText is checked by the builder's length, and by its text where the
+    // cell has no NUL: StringBuilder.toString() stops at a NUL (vyto/util/text
+    // says so), though the bytes are all in the builder.
+    let want = v.asString();
+    let appended = sb.len() == want.len + 2;
+    if (!has_nul(want)) { appended = appended && sb.toString() == "[" + want + "]"; }
+    let same = st.columnInt(i) == v.asInt() && st.columnFloat(i) == v.asFloat()
+        && st.columnText(i) == want && st.columnIsNull(i) == v.isNull() && appended;
+    let verdict = "same as columnValue";
+    if (!same) { verdict = "DIFFERS from columnValue"; }
+    print(label + ": " + v.kindName() + " int=" + str(st.columnInt(i)) + " float=" + str(st.columnFloat(i))
+          + " text=" + show(st.columnText(i)) + " null=" + str(st.columnIsNull(i)) + " - " + verdict);
+}
+
+// A driver that overrides none of the direct readers: they must still answer,
+// through columnValue (the defaults in vyto/db/driver).
+class OneRow extends Stmt {
+    fn init() { }
+    override fn columnCount(): int { return 3; }
+    override fn columnValue(i: int): Value {
+        if (i == 0) { return dbInt(7); }
+        if (i == 1) { return dbText("seven"); }
+        return dbNull();
+    }
+}
+
+fn main() {
+    let db = new Db(sqliteMemory());
+    let _ = db.execRaw("CREATE TABLE t (a, b)");
+    let _b = db.execRaw("INSERT INTO t VALUES (42, 2.5), ('12abc', 'héllo ✓'), (NULL, x'00ff'), ('', 'a' || char(0) || 'b')");
+
+    print("-- every cell, both ways");
+    let st = db.conn().prepare("SELECT a, b FROM t ORDER BY rowid");
+    let row = 0;
+    while (st.step() == STEP_ROW) {
+        row += 1;
+        check(st, 0, "row " + str(row) + " a");
+        check(st, 1, "row " + str(row) + " b");
+    }
+
+    print("-- what they return outlives the next step()");
+    st.reset();
+    let _c = st.step();
+    st.reset();
+    let _d = st.step();
+    let _e = st.step();                    // row 2: '12abc', 'héllo ✓'
+    let kept = st.columnText(1);
+    let built = new StringBuilder(32);
+    st.appendText(0, built);
+    built.append(" / ");
+    st.appendText(1, built);
+    let _f = st.step();                    // row 3 overwrites SQLite's buffers
+    let _g = st.step();
+    print("kept " + show(kept) + ", built " + show(built.toString()));
+
+    print("-- a driver with only columnValue");
+    let one = new OneRow();
+    let sb = new StringBuilder(16);
+    one.appendText(1, sb);
+    print("int=" + str(one.columnInt(0)) + " text=" + show(one.columnText(1)) + " appended=" + show(sb.toString())
+          + " null=" + str(one.columnIsNull(2)) + " " + str(one.columnIsNull(0)));
+
+    print("-- a finalized statement reads as empty");
+    st.finalize();
+    let sb2 = new StringBuilder(4);
+    st.appendText(0, sb2);
+    print("int=" + str(st.columnInt(0)) + " text=" + show(st.columnText(0)) + " null=" + str(st.columnIsNull(0))
+          + " appended=" + show(sb2.toString()));
+}

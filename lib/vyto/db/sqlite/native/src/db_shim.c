@@ -72,6 +72,8 @@ long long  vdb_column_int(void *st, int i)          { (void)st; (void)i; return 
 double     vdb_column_double(void *st, int i)       { (void)st; (void)i; return 0.0; }
 long long  vdb_column_bytes(void *st, int i)        { (void)st; (void)i; return 0; }
 long long  vdb_column_copy(void *st, int i, char *o, long long c) { (void)st; (void)i; (void)o; (void)c; return -1; }
+const char *vdb_column_text(void *st, int i)        { (void)st; (void)i; return 0; }
+long long  vdb_column_text_len(void *st, int i)     { (void)st; (void)i; return 0; }
 long long  vdb_column_name(void *st, int i, char *o, long long c) { (void)st; (void)i; (void)o; (void)c; return -1; }
 int        vdb_errcode(void *db)                    { (void)db; return VDB_ERR_UNSUPPORTED; }
 long long  vdb_errmsg(void *db, char *o, long long c) { (void)db; (void)o; (void)c; return 0; }
@@ -300,6 +302,26 @@ long long vdb_column_copy(void *st, int i, char *out, long long cap) {
         n = (long long)sqlite3_column_bytes(s, i);
     }
     return vdb_fill(out, cap, p, n);
+}
+
+/* A TEXT column's bytes, NOT copied: the direct readers in sqlite.vt
+ * (columnText, appendText) copy from this pointer before they return, and
+ * nothing else may call it. It dies at the next step/reset/finalize, like
+ * every sqlite3_column_text pointer. NULL for a NULL cell.
+ *
+ * vdb_column_text_len is its length. Asked after vdb_column_text, so the text
+ * conversion has already happened and the two agree (see vdb_column_bytes on
+ * why the order matters). */
+const char *vdb_column_text(void *st, int i) {
+    if (!st) return 0;
+    return (const char *)sqlite3_column_text((sqlite3_stmt *)st, i);
+}
+
+long long vdb_column_text_len(void *st, int i) {
+    sqlite3_stmt *s = (sqlite3_stmt *)st;
+    if (!s) return 0;
+    (void)sqlite3_column_text(s, i);
+    return (long long)sqlite3_column_bytes(s, i);
 }
 
 long long vdb_column_name(void *st, int i, char *out, long long cap) {

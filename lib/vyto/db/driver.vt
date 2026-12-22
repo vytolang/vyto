@@ -23,6 +23,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { Value, dbNull } from "vyto/db/value";
+import { StringBuilder } from "vyto/util/text";
 import { Dialect, ansi } from "vyto/db/dialect";
 
 // Error classes. Callers branch on these, never on the engine's prose — the
@@ -94,6 +95,25 @@ export class Stmt {
     virtual fn columnCount(): int { return 0; }
     virtual fn columnName(i: int): string { return ""; }
     virtual fn columnValue(i: int): Value { return dbNull(); }
+
+    // One cell of the current row without building a Value: for a hot loop
+    // over a prepared statement, where a Value per cell (and a copied string
+    // per text cell) costs more than the query. Valid after step() returned
+    // STEP_ROW, until the next step(), reset() or finalize(). 0-based.
+    //
+    // Each gives exactly what columnValue(i)'s asInt/asFloat/asString/isNull
+    // would, and these defaults are just that, so a driver that does not
+    // override them stays correct. Text is never parsed into a number, NULL
+    // and a blob read as "" (see vyto/db/value).
+    virtual fn columnInt(i: int): int { return this.columnValue(i).asInt(); }
+    virtual fn columnFloat(i: int): float { return this.columnValue(i).asFloat(); }
+    virtual fn columnText(i: int): string { return this.columnValue(i).asString(); }
+    virtual fn columnIsNull(i: int): bool { return this.columnValue(i).isNull(); }
+
+    // columnText(i) appended to sb, with no string in between when the driver
+    // can copy the cell straight from its own buffer. The way to put a column
+    // into a response being built.
+    virtual fn appendText(i: int, sb: StringBuilder) { sb.append(this.columnText(i)); }
 
     // Rewind for reuse. Bindings are cleared too: a statement that kept a stale
     // binding from a previous run is a data-corruption bug waiting for the one
