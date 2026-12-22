@@ -65,6 +65,11 @@ thread model, pre-fork is not a preference, it is the only route to multi-core.
 A supervisor re-forks any worker that dies, so a handler `panic` costs one
 worker rather than the service.
 
+On Linux a worker gets SIGTERM when its supervisor exits, however the
+supervisor ended, so killing the supervisor stops the server and no worker is
+left holding the port. Other POSIX systems have no equivalent: there, stop the
+workers too (`tests/suite/prefork.sh`).
+
 ## Request and response
 
 `ServerRequest` is a **view** over the connection's receive buffer. Headers are

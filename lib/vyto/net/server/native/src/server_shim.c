@@ -82,12 +82,33 @@ int32_t vt_srv_is_windows(void) { return 1; }
 #include <sys/wait.h>
 #ifdef __linux__
 #include <sys/sendfile.h>
+#include <sys/prctl.h>
+#include <signal.h>
 #else
 #include <sys/socket.h>
 #include <sys/uio.h>
 #endif
 
-int32_t vt_srv_fork(void) { return (int32_t)fork(); }
+/* Forks a worker, which must not outlive its supervisor. Nothing else ends a
+   worker whose supervisor is gone: it keeps the port and serves on, an orphan.
+   A stop that SIGTERMs the workers and then the supervisor did exactly that,
+   since the supervisor re-forked in between. On Linux the kernel sends the
+   worker SIGTERM when the supervisor exits, and a worker whose supervisor
+   died before that was set up exits at once. Other POSIX systems have no
+   equivalent; there an orphaned worker still has to be stopped by hand. */
+int32_t vt_srv_fork(void) {
+#ifdef __linux__
+    pid_t parent = getpid();
+    pid_t pid = fork();
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() != parent) _exit(0);
+    }
+    return (int32_t)pid;
+#else
+    return (int32_t)fork();
+#endif
+}
 int32_t vt_srv_waitpid(int32_t pid, int32_t options) { return (int32_t)waitpid((pid_t)pid, NULL, options); }
 
 int64_t vt_srv_cores(void) {
