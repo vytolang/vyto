@@ -317,6 +317,8 @@ export class DataTable extends Widget {
     edit_buf: string;   // in-progress edit text
     edit_all: bool;     // edit_buf is selected: the next key replaces it
     edit_orig: string;  // the cell's text when the edit opened
+    edit_caret: int;    // byte index of the caret in edit_buf
+    edit_click_x: float; // a click in the box being edited, placed at the next draw (-1 none)
     // type-ahead-to-select
     ta_buf: string;     // accumulated prefix
     ta_ms: int;         // time of last type-ahead key (reset window)
@@ -409,6 +411,8 @@ export class DataTable extends Widget {
         this.edit_buf = "";
         this.edit_all = false;
         this.edit_orig = "";
+        this.edit_caret = 0;
+        this.edit_click_x = -1.0;
         this.ta_buf = "";
         this.ta_ms = 0;
         this.ta_col = -1;
@@ -1281,6 +1285,8 @@ export class DataTable extends Widget {
         this.edit_all = false;
         this.edit_buf = this.cell_text(this.selected, this.cols[this.cur_col]);
         this.edit_orig = this.edit_buf;
+        this.edit_caret = this.edit_buf.len;
+        this.edit_click_x = -1.0;
         this.invalidate();
     }
     fn begin_edit_with(ch: string) {
@@ -1289,6 +1295,8 @@ export class DataTable extends Widget {
         this.edit_all = false;
         this.edit_orig = this.cell_text(this.selected, this.cols[this.cur_col]);
         this.edit_buf = ch;
+        this.edit_caret = ch.len;
+        this.edit_click_x = -1.0;
         this.invalidate();
     }
     // Opened by the mouse: the cell's text, selected, so typing replaces it
@@ -1372,19 +1380,61 @@ export class DataTable extends Widget {
             return true;
         }
         if (k == KEY_ESC) { this.editing = false; this.edit_all = false; this.invalidate(); return true; }
+        let t = this.edit_buf;
+        if (this.edit_caret > t.len) { this.edit_caret = t.len; }
         if (this.edit_all) {
-            // the selected text goes on the first key that changes it
+            // the selected text goes on the first key that changes it; an
+            // arrow drops the selection and puts the caret at that end
             this.edit_all = false;
-            if (k == KEY_BACKSPACE || k == KEY_DELETE) { this.edit_buf = ""; this.invalidate(); return true; }
-            if (ch.len > 0 && (this.mods() & MOD_CTRL) == 0) { this.edit_buf = ch; this.invalidate(); return true; }
+            if (k == KEY_BACKSPACE || k == KEY_DELETE) { this.edit_buf = ""; this.edit_caret = 0; this.invalidate(); return true; }
+            if (ch.len > 0 && (this.mods() & MOD_CTRL) == 0) { this.edit_buf = ch; this.edit_caret = ch.len; this.invalidate(); return true; }
+            if (k == KEY_LEFT || k == KEY_HOME) { this.edit_caret = 0; this.invalidate(); return true; }
+            if (k == KEY_RIGHT || k == KEY_END) { this.edit_caret = t.len; this.invalidate(); return true; }
             this.invalidate();
         }
+        if (k == KEY_LEFT) { this.edit_caret = utf8_prev(t, this.edit_caret); this.invalidate(); return true; }
+        if (k == KEY_RIGHT) { this.edit_caret = utf8_next(t, this.edit_caret); this.invalidate(); return true; }
+        if (k == KEY_HOME) { this.edit_caret = 0; this.invalidate(); return true; }
+        if (k == KEY_END) { this.edit_caret = t.len; this.invalidate(); return true; }
         if (k == KEY_BACKSPACE) {
-            if (this.edit_buf.len > 0) { this.edit_buf = this.edit_buf.slice(0, this.edit_buf.len - 1); this.invalidate(); }
+            if (this.edit_caret > 0) {
+                let p = utf8_prev(t, this.edit_caret);
+                this.edit_buf = t.slice(0, p) + t.slice(this.edit_caret, t.len);
+                this.edit_caret = p;
+                this.invalidate();
+            }
             return true;
         }
-        if (ch.len > 0 && (this.mods() & MOD_CTRL) == 0) { this.edit_buf = this.edit_buf + ch; this.invalidate(); }
+        if (k == KEY_DELETE) {
+            if (this.edit_caret < t.len) {
+                this.edit_buf = t.slice(0, this.edit_caret) + t.slice(utf8_next(t, this.edit_caret), t.len);
+                this.invalidate();
+            }
+            return true;
+        }
+        if (ch.len > 0 && (this.mods() & MOD_CTRL) == 0) {
+            this.edit_buf = t.slice(0, this.edit_caret) + ch + t.slice(this.edit_caret, t.len);
+            this.edit_caret += ch.len;
+            this.invalidate();
+        }
         return true;
+    }
+
+    // The caret position nearest x px into the edit text (the box's own
+    // padding taken off already).
+    fn caret_near(s: Painter, x: float): int {
+        let t = this.edit_buf;
+        let best = 0;
+        let bestd = x;
+        if (bestd < 0.0) { bestd = 0.0 - bestd; }
+        let i = 0;
+        while (i < t.len) {
+            i = utf8_next(t, i);
+            let d = s.text_width(t.slice(0, i)) - x;
+            if (d < 0.0) { d = 0.0 - d; }
+            if (d < bestd) { best = i; bestd = d; }
+        }
+        return best;
     }
 
     // ---- type-ahead-to-select --------------------------------------------
@@ -2238,13 +2288,23 @@ export class DataTable extends Widget {
             s.stroke_round(er, th.radius_sm, 1, th.primary);
             let tw = s.text_width(this.edit_buf);
             let fh = s.font_height();
+            if (this.edit_caret > this.edit_buf.len) { this.edit_caret = this.edit_buf.len; }
+            // text wider than the box scrolls so the caret stays in view
+            let cw = s.text_width(this.edit_buf.slice(0, this.edit_caret));
+            let off = 0.0;
+            if (cw > er.w - 14.0) { off = cw - (er.w - 14.0); }
+            if (this.edit_click_x >= 0.0) {
+                this.edit_caret = this.caret_near(s, this.edit_click_x - (er.x + 6.0) + off);
+                this.edit_click_x = -1.0;
+                cw = s.text_width(this.edit_buf.slice(0, this.edit_caret));
+            }
             if (this.edit_all && tw > 0) {
                 s.fill(Rect(er.x + 5, er.y + (er.h - fh) / 2.0, tw + 2, fh), mix(th.primary, th.surface_raised, 0.65));
             }
             s.clip_push(er, 0.0);
-            s.text_in(er, 6, this.edit_buf, th.on_surface);
+            s.text_in(er, 6.0 - off, this.edit_buf, th.on_surface);
             s.clip_pop();
-            if (!this.edit_all || tw == 0) { s.fill(Rect(er.x + 6 + tw + 1, er.y + (er.h - fh) / 2.0, 1, fh), th.primary); }
+            if (!this.edit_all || tw == 0) { s.fill(Rect(er.x + 6 + cw - off, er.y + (er.h - fh) / 2.0, 1, fh), th.primary); }
             if (this.grid) { s.line(cx + c.width, ry, cx + c.width, ry + rh, th.divider); }
             return;
         }
@@ -2740,7 +2800,11 @@ export class DataTable extends Widget {
             let erow = this.row_at(y);
             let ecol = this.col_at_content(this.content_x_at(fx));
             if (erow == this.selected && ecol == this.cur_col) {
-                if (this.edit_all) { this.edit_all = false; this.invalidate(); }
+                // the caret goes where the click was: placed when next drawn,
+                // which has the font to measure with
+                this.edit_all = false;
+                this.edit_click_x = fx;
+                this.invalidate();
                 return true;
             }
             this.commit_edit();
