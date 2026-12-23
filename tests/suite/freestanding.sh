@@ -66,6 +66,18 @@ else
     echo "FAIL freestanding_openssl_stub (vyto/crypto/openssl's VT_NO_LIBC arm does not build)"
     fail=1
 fi
+# vyto/net/uring's shim makes raw syscalls and maps the rings. Read with nm,
+# not the exit status (ar resolves nothing): the stub arm defines every vtu_*
+# entry point and reaches no syscall, mmap or rlimit call.
+if ./vytoc build tests/fixtures/uring_freestanding.vt --freestanding --cc gcc \
+        -o examples/.vyto-cache/liburing_fs.a >/dev/null 2>&1 &&
+   nm examples/.vyto-cache/liburing_fs.a 2>/dev/null | grep -q ' T vtu_open$' &&
+   ! nm examples/.vyto-cache/liburing_fs.a 2>/dev/null | grep -qE ' U (syscall|mmap|munmap|getrlimit|setrlimit)$'; then
+    echo "PASS freestanding_uring_stub"
+else
+    echo "FAIL freestanding_uring_stub (vyto/net/uring's VT_NO_LIBC arm does not build, or reaches libc)"
+    fail=1
+fi
 # And for vyto/desktop/secret, whose shim reaches open/fopen/rename and, on
 # Windows, crypt32. Read with nm, not the exit status (ar resolves nothing, so
 # a bypassed guard would still "build"): the stub arm defines every vsec_*

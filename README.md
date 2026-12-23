@@ -667,6 +667,7 @@ everything else is pure Vyto.
 | `vyto/net/http` ⚙ | HTTP client, `HttpPool` fan-out (libcurl multi) |
 | `vyto/net/server` | HTTP/1.1 server — routes with `:params`, one reactor (`runSingle`) or pre-forked over `SO_REUSEPORT` with a supervisor (`run`). Pure Vyto over `vyto/net/socket`; `apps/hackernews` is built on it |
 | `vyto/net/socket` ⚙ | TCP/UDP sockets, non-blocking mode, `PollSet` event loop |
+| `vyto/net/uring` ⚙ | Linux io_uring for servers that drive their own sockets: direct descriptors (no fd per connection), multishot receive into provided buffers, batched submit and reap. Raw syscalls, no liburing |
 | `vyto/net/websocket` ⚙ | WebSocket client |
 | `vyto/net/link` · `vyto/net/wifi` ⚙ | interface status and the control plane · WiFi scan and connect |
 | `vyto/net/ifaces` ⚙ | every adapter's kind (Ethernet, Wi-Fi, mobile), state, IPv4 address and subnet — Linux, macOS, Windows |

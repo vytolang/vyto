@@ -1,0 +1,170 @@
+// vyto/net/uring, end to end in one process: tests/suite/uring.sh runs it.
+//
+// The client side is ordinary blocking sockets from vyto/net/socket. A
+// connect completes in the kernel's listen queue without an accept call, so
+// one thread can play both ends: write as the client, then drive the ring
+// until the server side has done its part, then read as the client.
+//
+// Prints "PASS name" / "FAIL name (why)" per check, or one "SKIP" line when
+// this system has no usable io_uring.
+import { Ring, bufferId, raiseFileLimit, CQE_F_MORE, CQE_F_BUFFER, ENOBUFS, ECANCELED, EAGAIN } from "vyto/net/uring";
+import { socket_listen_reuseport, socket_connect, Socket } from "vyto/net/socket";
+import { StringBuilder } from "vyto/util/text";
+
+const K_ACCEPT: int = 1;
+const K_RECV: int = 2;
+const K_SEND: int = 3;
+const K_CLOSE: int = 4;
+const K_CANCEL: int = 5;
+
+class T {
+    r: Ring;
+    fails: int;
+    // The last completion of each kind.
+    res: int[];
+    flags: int[];
+    count: int[];
+    fn init(r: Ring) {
+        this.r = r;
+        this.res = [0, 0, 0, 0, 0, 0];
+        this.flags = [0, 0, 0, 0, 0, 0];
+        this.count = [0, 0, 0, 0, 0, 0];
+    }
+    fn check(name: string, ok: bool, why: string) {
+        if (ok) { print("PASS uring_" + name); }
+        else { print("FAIL uring_" + name + " (" + why + ")"); this.fails += 1; }
+    }
+    // Drives the ring until a completion of `kind` arrives (at most ~2 s).
+    // Received chunks are appended to `got` and their buffers given back,
+    // unless `keep` is set.
+    fn until(kind: int, got: StringBuilder, keep: bool): bool {
+        for (let round in 0..200) {
+            let _ = this.r.wait(1, 10000);
+            let n = this.r.reap();
+            let seen = false;
+            for (let i in 0..n) {
+                let t = this.r.tagAt(i);
+                let k = t & 15;
+                let res = this.r.resAt(i);
+                let fl = this.r.flagsAt(i);
+                this.res[k] = res;
+                this.flags[k] = fl;
+                this.count[k] += 1;
+                if (k == K_RECV && res > 0) {
+                    let id = bufferId(fl);
+                    let size = this.r.bufferSize(0);
+                    let mem = this.r.buffers(0);
+                    if (got != null) { got.append(strbytes(mem, id * size, id * size + res)); }
+                    if (!keep) { this.r.putBuffer(0, id); }
+                }
+                if (k == kind) { seen = true; }
+            }
+            if (seen) { return true; }
+        }
+        return false;
+    }
+}
+
+fn read_n(c: Socket, n: int): string {
+    let sb = new StringBuilder(n);
+    while (sb.len() < n) {
+        let part = c.recvText(n - sb.len());
+        if (part.len == 0) { break; }
+        sb.append(part);
+    }
+    return sb.toString();
+}
+
+fn main() {
+    let lim = raiseFileLimit();
+    let r = new Ring(64, cq: 256, files: 16);
+    if (!r.ok()) {
+        print("SKIP uring (no usable io_uring here: error " + str(r.error()) + ")");
+        return;
+    }
+    let t = new T(r);
+    t.check("file_limit", lim >= 16, "raiseFileLimit gave " + str(lim));
+    t.check("files", r.files() == 16, "table of " + str(r.files()));
+    t.check("buffer_ring", r.provideBuffers(0, 4, 64) == 0, "provideBuffers failed");
+    t.check("buffer_count_pow2", r.provideBuffers(1, 3, 64) < 0, "3 buffers accepted");
+
+    let l = socket_listen_reuseport("127.0.0.1", 0, 16);
+    let port = l.localPort();
+    let c = socket_connect("127.0.0.1", port);
+
+    // Accept into a direct slot.
+    let _a = r.accept(l.fd, K_ACCEPT);
+    t.check("accept", t.until(K_ACCEPT, null, false) && t.res[K_ACCEPT] >= 0 && t.res[K_ACCEPT] < 16,
+            "accept result " + str(t.res[K_ACCEPT]));
+    let slot = t.res[K_ACCEPT];
+
+    // One multishot receive, armed once, takes twenty messages: more than the
+    // four buffers, so each must come back through putBuffer.
+    let _r = r.recv(slot, 0, K_RECV);
+    let got = new StringBuilder(256);
+    let want = new StringBuilder(256);
+    for (let i in 0..20) {
+        let msg = "m" + str(i) + ";";
+        want.append(msg);
+        let _s = c.sendText(msg);
+        let _u = t.until(K_RECV, got, false);
+    }
+    t.check("multishot_recv", got.toString() == want.toString(), "got '" + got.toString() + "'");
+    t.check("multishot_more", (t.flags[K_RECV] & CQE_F_MORE) != 0 && (t.flags[K_RECV] & CQE_F_BUFFER) != 0,
+            "flags " + str(t.flags[K_RECV]));
+
+    // Send from a StringBuilder.
+    let sb = new StringBuilder(64);
+    sb.append("xxhello client");
+    let _p = r.send(slot, sb, 2, 12, K_SEND);
+    let sent = t.until(K_SEND, null, false);
+    t.check("send", sent && t.res[K_SEND] == 12, "send result " + str(t.res[K_SEND]));
+    t.check("send_bytes_arrive", read_n(c, 12) == "hello client", "client read something else");
+
+    // A nowait send to a peer that is not reading completes rather than
+    // waiting: short, or EAGAIN once the socket buffer is full.
+    let big = bytes(8 << 20);
+    let _b = r.sendBytes(slot, big, 0, big.len, K_SEND, nowait: true);
+    let fin = t.until(K_SEND, null, false);
+    let br = t.res[K_SEND];
+    t.check("send_nowait", fin && ((br > 0 && br < big.len) || br == EAGAIN),
+            "8 MB nowait send gave " + str(br));
+    // Drain what did go out, so the client is readable again.
+    if (br > 0) { let _d = read_n(c, br); }
+
+    // Keep the buffers: the group runs dry and the receive ends with ENOBUFS.
+    let dry = false;
+    for (let i in 0..8) {
+        let _s = c.sendText("k" + str(i));
+        let _u = t.until(K_RECV, null, true);
+        if (t.res[K_RECV] == ENOBUFS) { dry = true; break; }
+    }
+    t.check("enobufs", dry && (t.flags[K_RECV] & CQE_F_MORE) == 0, "last recv " + str(t.res[K_RECV]));
+    for (let id in 0..4) { r.putBuffer(0, id); }
+
+    // Arm again, then cancel it by its tag.
+    let _r2 = r.recv(slot, 0, K_RECV);
+    let _sub = r.submit();
+    let _c = r.cancel(K_RECV, K_CANCEL);
+    let _u2 = t.until(K_CANCEL, null, false);
+    if (t.count[K_RECV] > 0 && t.res[K_RECV] != ECANCELED) { let _u3 = t.until(K_RECV, null, false); }
+    t.check("cancel", t.res[K_CANCEL] == 0 && t.res[K_RECV] == ECANCELED,
+            "cancel " + str(t.res[K_CANCEL]) + ", recv " + str(t.res[K_RECV]));
+
+    // Closing the slot closes the connection: the client reads EOF.
+    let _x = r.closeSlot(slot, K_CLOSE);
+    let closed = t.until(K_CLOSE, null, false);
+    t.check("close", closed && t.res[K_CLOSE] == 0, "close result " + str(t.res[K_CLOSE]));
+    let tail = c.recvText(64);
+    t.check("close_eof", tail == "", "client read '" + tail + "'");
+
+    // The freed slot is handed out again.
+    let c2 = socket_connect("127.0.0.1", port);
+    let _a2 = r.accept(l.fd, K_ACCEPT);
+    let _u4 = t.until(K_ACCEPT, null, false);
+    t.check("slot_reused", t.res[K_ACCEPT] == slot, "second accept " + str(t.res[K_ACCEPT]));
+
+    // A second ring in the same process has its own table.
+    let r2 = new Ring(16, files: 4);
+    t.check("second_ring", r2.ok() && r2.files() == 4, "second ring error " + str(r2.error()));
+}

@@ -72,6 +72,7 @@ args is_release byte_comp cthunk`.
 | HTTP client | `vyto/net/http` | `http_get(url).header(k, v).send()` → `.status() .ok() .text() .json()`. Uses system libcurl on Linux/macOS. **Android: `vyto/mobile/android/net`** |
 | HTTP server | `vyto/net/server` | `server(port)`, `.get/.post("/x/:id", (req, res) => ...)`, `.run()` |
 | TCP/UDP sockets | `vyto/net/socket` | |
+| io_uring (Linux) | `vyto/net/uring` | `new Ring(entries, cq:, files:)`, `provideBuffers`, `accept/recv/send/closeSlot` with a 64-bit tag, `wait` + `reap`. For a hand-rolled server loop; `vyto/net/server` is the ordinary choice |
 | Network adapters: kind, IPv4, subnet | `vyto/net/ifaces` | `netIfaces()`; a snapshot, every platform |
 | WebSocket client | `vyto/net/websocket` | |
 | Interfaces, Wi-Fi, raw frames | `vyto/net/link`, `/wifi`, `/raw` | Linux |
