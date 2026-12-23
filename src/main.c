@@ -2460,9 +2460,25 @@ int main(int argc, char **argv) {
     if (freestanding) {
         const char *lib = outpath ? outpath
                                   : arena_printf(&g_arena, "%s/lib%s.a", cache, stem_of(input));
-        if (relink || !file_exists(lib)) {
-            char *cmdline = arena_printf(&g_arena, "rm -f %s && ar rcs %s%s", lib, lib, objs.data);
+        /* Stamped like the exe's link below. `relink` only says something was
+           compiled in this build, and an archive whose objects all came from
+           the cache needs rebuilding too when they are different objects: a
+           shim edited and then put back has its original object cached, and
+           the archive kept the edited one (found by fault-injecting
+           freestanding_uring_stub). The objects are content-keyed, so the
+           command names exactly what the archive must hold. */
+        char *cmdline = arena_printf(&g_arena, "rm -f %s && ar rcs %s%s", lib, lib, objs.data);
+        const char *astamp = arena_printf(&g_arena, "%s/ar-%016llx.cmd", cache,
+                                          (unsigned long long)fnv1a(lib, strlen(lib)));
+        size_t aold_len = 0;
+        char *aold = read_file(astamp, &aold_len);
+        bool achanged = !aold || aold_len != strlen(cmdline) ||
+                        memcmp(aold, cmdline, aold_len) != 0;
+        if (relink || achanged || !file_exists(lib)) {
             if (run_cmd(cmdline, verbose) != 0) fatal("archive failed");
+            bool asch = false;
+            if (!write_if_changed(astamp, cmdline, strlen(cmdline), &asch))
+                fatal("cannot write %s", astamp);
         }
         if (verbose) fprintf(stderr, "wrote %s\n", lib);
         sb_free(&objs);

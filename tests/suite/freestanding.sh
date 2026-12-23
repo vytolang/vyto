@@ -78,6 +78,34 @@ else
     echo "FAIL freestanding_uring_stub (vyto/net/uring's VT_NO_LIBC arm does not build, or reaches libc)"
     fail=1
 fi
+# A freestanding archive holds the objects of the build that made it. It was
+# rebuilt only when Vyto code compiled, so a shim edit never reached it: B's
+# build kept A's object, and so did A's again (a cache hit). Every step is
+# checked, both ways: a check of the last step alone passes on the stuck
+# archive. Read with nm.
+fa="$CASE_TMP/fsarc"
+mkdir -p "$fa/native/src"
+printf 'extern "C" { fn fsarc_v(): i32; }\nexport fn fsarc(): int { return fsarc_v() as int; }\n' > "$fa/fsarcmod.vt"
+printf 'import { fsarc } from "fsarcmod";\nfn main() { print(str(fsarc())); }\n' > "$fa/app.vt"
+fsarc_build() {   # MARK: write the shim with that marker symbol, archive, list its symbols
+    printf 'int fsarc_mark_%s;\nint fsarc_v(void) { return 1; }\n' "$1" > "$fa/native/src/fsarc.c"
+    ./vytoc build "$fa/app.vt" --freestanding --cc gcc -o "$fa/libapp.a" >/dev/null 2>&1 &&
+        nm "$fa/libapp.a" 2>/dev/null
+}
+fsarc_ok=true
+for m in a b a; do
+    syms=$(fsarc_build $m)
+    other=a; [ $m = a ] && other=b
+    if ! echo "$syms" | grep -q "fsarc_mark_$m\$" || echo "$syms" | grep -q "fsarc_mark_$other\$"; then
+        fsarc_ok=false
+    fi
+done
+if $fsarc_ok; then
+    echo "PASS freestanding_archive_follows_objects"
+else
+    echo "FAIL freestanding_archive_follows_objects (the archive kept an object from the previous build)"
+    fail=1
+fi
 # And for vyto/desktop/secret, whose shim reaches open/fopen/rename and, on
 # Windows, crypt32. Read with nm, not the exit status (ar resolves nothing, so
 # a bypassed guard would still "build"): the stub arm defines every vsec_*
