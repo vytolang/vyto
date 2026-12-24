@@ -12,7 +12,21 @@
 //
 // The native response buffer is owned by `Response` and freed by its deinit.
 // A transport failure (host down, timeout, TLS error) is soft: `status()` is 0
-// and `ok()` is false. Requires libcurl (like vyto/net); Linux + macOS.
+// and `ok()` is false; `error()` says why, and `sent()` says whether the
+// request got out before it failed:
+//
+//     let r = http_post(url).body(sale).atMostOnce().send();
+//     if (r.status() == 0 && r.sent() == SENT_NONE) { retry(); }   // never left
+//     if (r.status() == 0 && r.sent() != SENT_NONE) { ask(); }     // may have acted
+//
+// `atMostOnce()` matters there: without it, when a kept-alive connection the
+// client reused dies before the answer, curl quietly sends the request again
+// on a new one, so a server that acted on the first copy gets a second.
+//
+// Redirects are followed for GET and HEAD only. A POST, PUT or DELETE that
+// gets a 30x returns it (`status()` 307, `header("location")`), because
+// following it would send the request a second time, to another address.
+// Requires libcurl (like vyto/net); Linux + macOS.
 
 #link "curl" if "linux"
 #link "curl" if "macos"
@@ -30,7 +44,12 @@ import { url_encode } from "vyto/util/url";
 extern "C" {
     fn http_perform(method: cstring, url: cstring, header_lines: cstring,
                     body: cstring, body_len: i64, timeout_ms: i64): rawptr;
+    fn http_perform_x(method: cstring, url: cstring, header_lines: cstring,
+                      body: cstring, body_len: i64, timeout_ms: i64, flags: i64): rawptr;
     fn http_status(h: rawptr): i64;
+    fn http_errcode(h: rawptr): i64;
+    fn http_errtext(h: rawptr): cstring;
+    fn http_sent(h: rawptr): i64;
     fn http_body_data(h: rawptr): cstring;
     fn http_body_len(h: rawptr): i64;
     fn http_body_copy(h: rawptr, out: cstring, cap: i64): i64;
@@ -43,12 +62,19 @@ extern "C" {
     fn http_multi_new(): rawptr;
     fn http_multi_add(h: rawptr, method: cstring, url: cstring, header_lines: cstring,
                       body: cstring, body_len: i64, timeout_ms: i64): rawptr;
+    fn http_multi_add_x(h: rawptr, method: cstring, url: cstring, header_lines: cstring,
+                        body: cstring, body_len: i64, timeout_ms: i64, flags: i64): rawptr;
     fn http_multi_perform(h: rawptr, timeout_ms: i32): i32;
     fn http_multi_next_done(h: rawptr): rawptr;
     fn http_multi_free(h: rawptr);
     fn http_ipresolve_set(mode: i32);
     fn http_ca_file_set(path: cstring);
 }
+
+// How much of a request was written before its transfer ended (Response.sent).
+export const SENT_NONE: int = 0;   // nothing: no connection, or it failed first
+export const SENT_SOME: int = 1;   // part of it: the server cannot have acted on it whole
+export const SENT_ALL:  int = 2;   // all of it: the server may have acted
 
 // A completed HTTP response. Owns the native buffer; freed on teardown.
 export class Response {
@@ -57,6 +83,16 @@ export class Response {
 
     fn status(): int { return http_status(this.h) as int; }
     fn ok(): bool { let s = this.status(); return s >= 200 && s < 300; }
+
+    // libcurl's error code for a failed transfer, 0 when one completed (any
+    // status, 500 included). 6 = host not resolved, 7 = could not connect,
+    // 28 = timed out, 52 = closed with no reply, 56 = reset while receiving.
+    fn errorCode(): int { return http_errcode(this.h) as int; }
+    // The same as text, "" when the transfer completed.
+    fn error(): string { return str(http_errtext(this.h)); }
+    // How much of the request was written: SENT_NONE, SENT_SOME or SENT_ALL.
+    // A completed transfer is SENT_ALL.
+    fn sent(): int { return http_sent(this.h) as int; }
 
     // Body as text (NUL bytes truncate — use bytes() for binary).
     fn text(): string { return str(http_body_data(this.h)); }
@@ -111,6 +147,7 @@ export class Request {
     hasBody: bool;
     timeout: int;
     queried: bool;     // has the URL already gained a '?'
+    once: bool;        // atMostOnce: a new connection, never reused
 
     fn init(method: string, url: string) {
         this.method = method;
@@ -120,6 +157,7 @@ export class Request {
         this.hasBody = false;
         this.timeout = 0;
         this.queried = url.index_of("?") >= 0;
+        this.once = false;
     }
 
     fn header(k: string, v: string): Request {
@@ -147,11 +185,26 @@ export class Request {
     }
     fn timeoutMs(ms: int): Request { this.timeout = ms; return this; }
 
+    // Never let the request reach the server twice. Without this, when a
+    // kept-alive connection the client reused dies before any answer, curl
+    // sends the request again on a new one, silently, and the server may have
+    // acted on the first copy. With it the request goes on a new connection
+    // that is closed afterwards, and a lost answer comes back as an error with
+    // sent() == SENT_ALL, for the caller to resolve. For a payment, or an
+    // invoice sent to a tax authority. It costs a connection (and a TLS
+    // handshake) per request.
+    fn atMostOnce(): Request { this.once = true; return this; }
+
+    fn flags(): i64 {
+        if (this.once) { return 1 as i64; }
+        return 0 as i64;
+    }
+
     fn send(): Response {
         let blen = 0;
         if (this.hasBody) { blen = this.payload.len; }
-        let h = http_perform(this.method.cstr(), this.url.cstr(), this.hdrs.cstr(),
-                             this.payload.cstr(), blen as i64, this.timeout as i64);
+        let h = http_perform_x(this.method.cstr(), this.url.cstr(), this.hdrs.cstr(),
+                               this.payload.cstr(), blen as i64, this.timeout as i64, this.flags());
         return new Response(h);
     }
 
@@ -225,8 +278,8 @@ export class HttpPool {
     fn add(req: Request): int {
         let blen = 0;
         if (req.hasBody) { blen = req.payload.len; }
-        let handle = http_multi_add(this.h, req.method.cstr(), req.url.cstr(), req.hdrs.cstr(),
-                                    req.payload.cstr(), blen as i64, req.timeout as i64);
+        let handle = http_multi_add_x(this.h, req.method.cstr(), req.url.cstr(), req.hdrs.cstr(),
+                                      req.payload.cstr(), blen as i64, req.timeout as i64, req.flags());
         if (handle == null) { return -1; }   // out of memory; nothing queued
         let id = this.next_id;
         this.next_id += 1;

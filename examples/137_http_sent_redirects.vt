@@ -1,0 +1,199 @@
+// vyto/net/http — what a failed transfer reports, and which requests follow a
+// redirect. A client that must not do a thing twice (a payment, a signed
+// invoice) needs to know, when a request fails, whether it got out:
+//
+//   SENT_NONE  nothing was written: no connection. Safe to retry.
+//   SENT_SOME  part of it: the server cannot have the whole request.
+//   SENT_ALL   all of it: the server may have acted, so the outcome is unknown.
+//
+// And a POST that gets a 307 must not be sent again to the new address, so
+// only GET and HEAD follow redirects.
+//
+// Nor may curl send it again on its own: when a kept-alive connection it
+// reused dies before any answer, it quietly resends the request on a new one.
+// Request.atMostOnce() puts the request on a connection of its own instead.
+//
+// Everything runs in this one thread: an HttpPool, a vyto/net/server and a raw
+// socket listener take turns, none of them blocking.
+
+import { server, Server } from "vyto/net/server";
+import { HttpPool, http_request, SENT_NONE, SENT_SOME, SENT_ALL } from "vyto/net/http";
+import { Socket, socket_listen_on } from "vyto/net/socket";
+
+// A listener that misbehaves on purpose. "after_body" reads the whole request
+// and then closes without answering; "early" reads the first bytes it gets and
+// closes with the rest unread, which makes the kernel reset the connection
+// while the client is still writing.
+class Rude {
+    lis: Socket;
+    mode: string;
+    conns: Socket[];
+    got: int[];
+    want: int;          // bytes of request "after_body" waits for
+
+    fn init(mode: string, want: int) {
+        this.lis = socket_listen_on("127.0.0.1", 0, 16);
+        let _ = this.lis.setNonBlocking(true);
+        this.mode = mode;
+        this.conns = [];
+        this.got = [];
+        this.want = want;
+    }
+    fn port(): int { return this.lis.localPort(); }
+
+    fn step() {
+        let c = this.lis.tryAccept();
+        if (c != null) { this.conns.push(c); this.got.push(0); }
+        let i = 0;
+        while (i < this.conns.len) {
+            let r = this.conns[i].tryRecv(65536);
+            if (r.status > 0) { this.got[i] = this.got[i] + r.status; }
+            let done = r.status == 0 || r.status == -2
+                    || (r.status > 0 && this.mode == "early")
+                    || (this.mode == "after_body" && this.got[i] >= this.want);
+            if (done) {
+                this.conns[i].close();
+                this.conns.remove_at(i);
+                this.got.remove_at(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+// Answers every request with 200 and keeps the connection, except the
+// `drop`th one overall, which it reads and then hangs up on. A request is
+// counted when a chunk ends with the body's closing brace: on loopback a small
+// request arrives in one read.
+class Dropper {
+    lis: Socket;
+    conns: Socket[];
+    drop: int;
+    seen: int;
+
+    fn init(drop: int) {
+        this.lis = socket_listen_on("127.0.0.1", 0, 16);
+        let _ = this.lis.setNonBlocking(true);
+        this.conns = [];
+        this.drop = drop;
+        this.seen = 0;
+    }
+    fn port(): int { return this.lis.localPort(); }
+
+    fn step() {
+        let c = this.lis.tryAccept();
+        if (c != null) { this.conns.push(c); }
+        let i = 0;
+        while (i < this.conns.len) {
+            let r = this.conns[i].tryRecv(65536);
+            let close = r.status == 0 || r.status == -2;
+            if (r.status > 0 && r.data[r.status - 1] == 125) {
+                this.seen += 1;
+                if (this.seen == this.drop) {
+                    close = true;
+                } else {
+                    let _ = this.conns[i].sendText("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                }
+            }
+            if (close) {
+                this.conns[i].close();
+                this.conns.remove_at(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+class Loop {
+    srv: Server;
+    pool: HttpPool;
+    rude: Rude[];
+    droppers: Dropper[];
+    fn init(srv: Server, pool: HttpPool) { this.srv = srv; this.pool = pool; this.rude = []; this.droppers = []; }
+
+    // Step everything until request `id` finishes; describe how it ended.
+    fn run(id: int): string {
+        for (let turn in 0..20000) {
+            this.srv.step(0);
+            for (let r in this.rude) { r.step(); }
+            for (let d in this.droppers) { d.step(); }
+            for (let p in this.pool.poll(1)) {
+                if (p.id == id) {
+                    let rs = p.resp;
+                    let sent = "none";
+                    if (rs.sent() == SENT_SOME) { sent = "some"; }
+                    if (rs.sent() == SENT_ALL) { sent = "all"; }
+                    let err = "";
+                    if (rs.errorCode() != 0) { err = ` err={rs.errorCode()} ({rs.error() != ""})`; }
+                    let body = rs.text();
+                    if (body.len > 20) { body = body.slice(0, 20); }
+                    return `status={rs.status()} sent={sent}{err} body={body}`;
+                }
+            }
+        }
+        return "no answer";
+    }
+}
+
+fn main() {
+    let srv = server(0).bindHost("127.0.0.1").withDrainMs(2000);
+    srv.get("/final", (req, res) => { res.text(200, "final " + req.method()); });
+    srv.get("/go", (req, res) => { res.redirect(302, "/final"); });
+    srv.post("/go", (req, res) => { res.redirect(307, "/final"); });
+    srv.put("/go", (req, res) => { res.redirect(308, "/final"); });
+    srv.post("/ok", (req, res) => { res.text(200, "took " + `{req.bodyText().len}`); });
+    srv.log.timestamps(false);
+    srv.log.levelName("error");
+    print("started: " + `{srv.start()}`);
+    let base = `http://127.0.0.1:{srv.port}`;
+    let pool = new HttpPool();
+    let lp = new Loop(srv, pool);
+
+    print("-- redirects");
+    print("GET 302:  " + lp.run(pool.add(http_request("GET", base + "/go").timeoutMs(5000))));
+    print("POST 307: " + lp.run(pool.add(http_request("POST", base + "/go").body("sale").timeoutMs(5000))));
+    print("PUT 308:  " + lp.run(pool.add(http_request("PUT", base + "/go").body("item").timeoutMs(5000))));
+
+    print("-- completed transfers are SENT_ALL with no error");
+    print("POST ok:  " + lp.run(pool.add(http_request("POST", base + "/ok").body("abc").timeoutMs(5000))));
+    print("GET 404:  " + lp.run(pool.add(http_request("GET", base + "/nope").timeoutMs(5000))));
+
+    print("-- nothing sent: no listener on the port");
+    let gone = socket_listen_on("127.0.0.1", 0, 1);
+    let dead_port = gone.localPort();
+    gone.close();
+    print("refused:  " + lp.run(pool.add(http_request("POST", `http://127.0.0.1:{dead_port}/sales`).body("sale").timeoutMs(5000))));
+
+    print("-- all sent: the server read the request, then hung up");
+    let body = "{\"invoice\":42}";
+    let after = new Rude("after_body", 60);   // the head alone is longer than this
+    lp.rude.push(after);
+    print("no reply: " + lp.run(pool.add(http_request("POST", `http://127.0.0.1:{after.port()}/sales`).body(body).timeoutMs(5000))));
+
+    print("-- some sent: reset while a large body was still going out");
+    let early = new Rude("early", 0);
+    lp.rude.push(early);
+    let big = "0123456789abcdef";
+    while (big.len < 64 * 1024 * 1024) { big = big + big; }
+    // Which error curl reports here depends on timing (52, 55 or 56), so only
+    // the part that matters is printed.
+    let reset = lp.run(pool.add(http_request("POST", `http://127.0.0.1:{early.port()}/upload`).body(big).timeoutMs(10000)));
+    print("reset:    " + reset.slice(0, reset.index_of(" err=")));
+
+    print("-- a reused connection dies before the answer");
+    // The pool keeps the first request's connection, and the second reuses it.
+    for (let once in [false, true]) {
+        let d = new Dropper(2);
+        lp.droppers.push(d);
+        let url = `http://127.0.0.1:{d.port()}/sales`;
+        let a = http_request("POST", url).body(body).timeoutMs(5000);
+        let b = http_request("POST", url).body(body).timeoutMs(5000);
+        let label = "resent:   ";
+        if (once) { a = a.atMostOnce(); b = b.atMostOnce(); label = "once:     "; }
+        let first = lp.run(pool.add(a));
+        let second = lp.run(pool.add(b));
+        print(label + first.slice(0, first.index_of(" ")) + ", then " + second + ` (server saw {d.seen})`);
+    }
+}

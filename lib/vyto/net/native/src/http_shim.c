@@ -16,7 +16,27 @@ typedef struct {
     char *hdr;  size_t hlen, hcap;
     long status;
     struct curl_slist *hl;  /* request headers, freed in http_free */
+    int64_t body_len;       /* request body length, to tell a part sent from all */
+    int err;                /* CURLcode of the transfer; 0 = it completed */
+    int sent;               /* SENT_NONE / SENT_SOME / SENT_ALL, below */
 } HttpResp;
+
+/* How much of the request reached the socket before the transfer ended. A
+   caller that must not do a thing twice (a payment, a signed invoice) retries
+   SENT_NONE freely; after SENT_SOME or SENT_ALL the server may have acted, so
+   the outcome is unknown until asked. Mirrors SENT_* in http.vt. */
+#define SENT_NONE 0
+#define SENT_SOME 1
+#define SENT_ALL  2
+
+/* Redirects are followed for GET and HEAD only. Following one on a POST or
+   PUT resends the request somewhere else (307/308 keep the method and body),
+   which is exactly what a non-repeatable request must never do silently; the
+   30x is returned to the caller instead. */
+static long follow_for(const char *method) {
+    if (!method || !*method) return 1L;
+    return (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) ? 1L : 0L;
+}
 
 static int grow(char **buf, size_t *len, size_t *cap, const char *p, size_t n) {
     if (*len + n + 1 > *cap) {
@@ -138,15 +158,19 @@ void http_ca_file_set(const char *path) { vnet_ca_file_set(path); }
 /* Configure a fresh easy handle to write into `r`. Stashes the header slist in
    r->hl so it outlives the transfer (needed for the multi path) and is freed by
    http_free. */
+/* Flags for http_perform_x / http_multi_add_x (Request.atMostOnce). */
+#define HTTP_AT_MOST_ONCE 1
+
 static void configure_easy(CURL *curl, const char *method, const char *url,
                            const char *header_lines, const char *body,
-                           long body_len, long timeout_ms, HttpResp *r) {
+                           long body_len, long timeout_ms, int64_t flags, HttpResp *r) {
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, body_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, r);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, hdr_cb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, r);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, follow_for(method));
+    r->body_len = (body && body_len > 0) ? body_len : 0;
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "vyto-http/0.1");
     curl_easy_setopt(curl, CURLOPT_IPRESOLVE, g_ip_resolve);
@@ -173,14 +197,52 @@ static void configure_easy(CURL *curl, const char *method, const char *url,
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0L);
     }
 
+    if (flags & HTTP_AT_MOST_ONCE) {
+        /* libcurl resends a request, once and silently, when a connection it
+           reused from its cache dies before any of the answer arrives
+           ("Connection died, retrying a fresh connect"). It cannot tell a
+           kept-alive connection the server had already closed from one that
+           carried the request and then dropped, so the server may get it
+           twice. A request on a new connection that is never cached is not
+           "reused", and that retry cannot happen: the drop comes back as an
+           error with sent=ALL instead. */
+        curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L);
+        curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 1L);
+    }
+
     r->hl = build_headers(header_lines);
     if (r->hl) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, r->hl);
 }
 
+/* Record how a finished transfer ended: status on success, else the curl
+   error, and in both cases how much of the request was written.
+   CURLINFO_REQUEST_SIZE counts the request bytes curl wrote (headers, and a
+   body sent with them); CURLINFO_SIZE_UPLOAD_T counts body bytes sent on their
+   own. Nothing written means the request never left: no connection, or one
+   that failed before the first byte. */
+static void record_outcome(CURL *curl, CURLcode res, HttpResp *r) {
+    r->err = (int)res;
+    if (res == CURLE_OK)
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &r->status);
+    else
+        r->status = 0; /* transport failure — soft, status 0 */
+    long req = 0;
+    curl_off_t up = 0;
+    curl_easy_getinfo(curl, CURLINFO_REQUEST_SIZE, &req);
+    curl_easy_getinfo(curl, CURLINFO_SIZE_UPLOAD_T, &up);
+    if (req <= 0 && up <= 0)               r->sent = SENT_NONE;
+    else if (res == CURLE_OK)              r->sent = SENT_ALL;
+    else if (r->body_len == 0 || up >= r->body_len || req >= r->body_len)
+                                           r->sent = SENT_ALL;
+    else                                   r->sent = SENT_SOME;
+}
+
 /* header_lines: newline-separated "Key: Value" entries (may be empty).
    body/body_len: request body (may be NULL/0). timeout_ms: 0 => defaults. */
-HttpResp *http_perform(const char *method, const char *url, const char *header_lines,
-                       const char *body, int64_t body_len, int64_t timeout_ms) {
+/* http_perform with flags (HTTP_AT_MOST_ONCE). The old entry points keep
+   their signatures for callers that bind them directly. */
+HttpResp *http_perform_x(const char *method, const char *url, const char *header_lines,
+                         const char *body, int64_t body_len, int64_t timeout_ms, int64_t flags) {
     ensure_global_init();
 
     CURL *curl = curl_easy_init();
@@ -188,19 +250,29 @@ HttpResp *http_perform(const char *method, const char *url, const char *header_l
     HttpResp *r = (HttpResp *)calloc(1, sizeof *r);
     if (!r) { curl_easy_cleanup(curl); return NULL; }
 
-    configure_easy(curl, method, url, header_lines, body, body_len, timeout_ms, r);
+    configure_easy(curl, method, url, header_lines, body, body_len, timeout_ms, flags, r);
 
     CURLcode res = curl_easy_perform(curl);
-    if (res == CURLE_OK)
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &r->status);
-    else
-        r->status = 0; /* transport failure — soft, status 0 */
+    record_outcome(curl, res, r);
 
     curl_easy_cleanup(curl);
     return r;
 }
 
+HttpResp *http_perform(const char *method, const char *url, const char *header_lines,
+                       const char *body, int64_t body_len, int64_t timeout_ms) {
+    return http_perform_x(method, url, header_lines, body, body_len, timeout_ms, 0);
+}
+
 int64_t http_status(HttpResp *r) { return r ? r->status : 0; }
+/* The transfer's CURLcode (0 = completed), its text, and how much of the
+   request was sent (SENT_*). A NULL handle reads as "failed, nothing sent". */
+int64_t http_errcode(HttpResp *r) { return r ? (int64_t)r->err : (int64_t)CURLE_OUT_OF_MEMORY; }
+const char *http_errtext(HttpResp *r) {
+    if (!r) return curl_easy_strerror(CURLE_OUT_OF_MEMORY);
+    return r->err ? curl_easy_strerror((CURLcode)r->err) : "";
+}
+int64_t http_sent(HttpResp *r) { return r ? (int64_t)r->sent : SENT_NONE; }
 const char *http_body_data(HttpResp *r) { return (r && r->body) ? r->body : ""; }
 int64_t http_body_len(HttpResp *r) { return r ? (int64_t)r->blen : 0; }
 const char *http_headers(HttpResp *r) { return (r && r->hdr) ? r->hdr : ""; }
@@ -262,7 +334,7 @@ int64_t http_stream(const char *method, const char *url, const char *header_line
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, stream_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, follow_for(method));
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "vyto-http/0.1");
     curl_easy_setopt(curl, CURLOPT_IPRESOLVE, g_ip_resolve);
@@ -343,19 +415,25 @@ static void multi_untrack(HttpMulti *hm, CURL *curl) {
 
 /* Queue a request; returns the HttpResp the result will land in (NULL on OOM).
    Owned by Vyto: freed by http_free once the transfer is popped. */
-HttpResp *http_multi_add(HttpMulti *hm, const char *method, const char *url,
-                         const char *header_lines, const char *body,
-                         int64_t body_len, int64_t timeout_ms) {
+HttpResp *http_multi_add_x(HttpMulti *hm, const char *method, const char *url,
+                           const char *header_lines, const char *body,
+                           int64_t body_len, int64_t timeout_ms, int64_t flags) {
     if (!hm) return NULL;
     CURL *curl = curl_easy_init();
     if (!curl) return NULL;
     HttpResp *r = (HttpResp *)calloc(1, sizeof *r);
     if (!r) { curl_easy_cleanup(curl); return NULL; }
-    configure_easy(curl, method, url, header_lines, body, body_len, timeout_ms, r);
+    configure_easy(curl, method, url, header_lines, body, body_len, timeout_ms, flags, r);
     curl_easy_setopt(curl, CURLOPT_PRIVATE, r);
     curl_multi_add_handle(hm->m, curl);
     multi_track(hm, curl);
     return r;
+}
+
+HttpResp *http_multi_add(HttpMulti *hm, const char *method, const char *url,
+                         const char *header_lines, const char *body,
+                         int64_t body_len, int64_t timeout_ms) {
+    return http_multi_add_x(hm, method, url, header_lines, body, body_len, timeout_ms, 0);
 }
 
 /* Pump all queued transfers, blocking up to timeout_ms for activity. Returns
@@ -382,12 +460,7 @@ HttpResp *http_multi_next_done(HttpMulti *hm) {
         CURL *curl = msg->easy_handle;
         HttpResp *r = NULL;
         curl_easy_getinfo(curl, CURLINFO_PRIVATE, &r);
-        if (r) {
-            if (msg->data.result == CURLE_OK)
-                curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &r->status);
-            else
-                r->status = 0; /* transport failure — soft, status 0 */
-        }
+        if (r) record_outcome(curl, msg->data.result, r);
         curl_multi_remove_handle(hm->m, curl);
         multi_untrack(hm, curl);
         curl_easy_cleanup(curl);
