@@ -35,6 +35,7 @@
 
 import { Socket, PollSet, RecvResult, socket_connect, socket_connect_async,
          POLL_READ, POLL_WRITE } from "vyto/net/socket";
+import { monoMs } from "vyto/util/time";
 
 // What state the transport is in. `err` carries the prose; this is what the
 // driver branches on.
@@ -284,9 +285,7 @@ export class SockIo extends WireIo {
         let ev = POLL_READ;
         if (forWrite) { ev = POLL_WRITE; }
         this.poll.modify(this.sock, ev);
-        let t = this.timeoutMs;
-        if (t <= 0) { t = -1; }               // wait forever
-        return this.poll.wait(t) > 0;
+        return wait_ready(this.poll, this.timeoutMs) > 0;
     }
 
     override fn close() {
@@ -295,6 +294,30 @@ export class SockIo extends WireIo {
     }
 
     deinit { this.close(); }
+}
+
+// Wait on `ps` for up to `ms` (<= 0: no limit). A signal ends PollSet.wait
+// early with 0 ready -- socket_shim.c's EINTR rule, which a server loop relies
+// on to notice a SIGTERM at once -- so a 0 is a timeout only once the deadline
+// has passed. Before that the wait resumes for what is left. Without this, any
+// program that watches a signal (net/server's run() does) failed the query in
+// progress whenever one arrived, and the connection with it.
+fn wait_ready(ps: PollSet, ms: int): int {
+    if (ms <= 0) {
+        while (true) {
+            let n = ps.wait(-1);
+            if (n != 0) { return n; }
+        }
+    }
+    let deadline = (monoMs() as int) + ms;
+    let left = ms;
+    while (true) {
+        let n = ps.wait(left);
+        if (n != 0) { return n; }
+        left = deadline - (monoMs() as int);
+        if (left <= 0) { return 0; }
+    }
+    return 0;
 }
 
 // Connect, or return null. The caller turns that into a Conn whose isOpen() is
@@ -338,7 +361,7 @@ export fn dialTcpEx(host: string, port: int, connectMs: int, readMs: int): SockI
     // and skipping it would hand back a socket whose every operation errors.
     let ps = new PollSet();
     ps.add(s, POLL_WRITE);
-    if (ps.wait(connectMs) <= 0) { s.close(); return null; }
+    if (wait_ready(ps, connectMs) <= 0) { s.close(); return null; }
     if (s.connResult() != 0) { s.close(); return null; }
     return new SockIo(s, readMs);
 }
