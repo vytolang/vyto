@@ -662,6 +662,13 @@ everything else is pure Vyto.
 
 **Networking** — `vyto/net` ⚙
 
+Benchmarked in the public [$12 server challenge](https://github.com/arjaythedev/twelve-dollar-server-challenge/blob/main/LEADERBOARD.md)
+(one shared 1 vCPU / 2 GB box, the same load test for every entry, SQLite as the database):
+[on `vyto/net/server`](https://github.com/arjaythedev/twelve-dollar-server-challenge/tree/main/submissions/vyto-epoll-emuthomi)
+it held 105,000 users at 10,306 req/s, and
+[on `vyto/net/uring`](https://github.com/arjaythedev/twelve-dollar-server-challenge/tree/main/submissions/vyto-iouring-emuthomi)
+172,000 users at 16,882 req/s (December 2026).
+
 | Module | What it gives you |
 |--------|-------------------|
 | `vyto/net/http` ⚙ | HTTP client, `HttpPool` fan-out (libcurl multi) |
