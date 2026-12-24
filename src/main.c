@@ -809,6 +809,24 @@ static const char *c_str_escape(const char *s) {
     return out;
 }
 
+/* FNV-1a of a file's bytes, read in chunks (an asset may be large and the
+   arena is never freed during a build); the same value fnv1a() gives over
+   the whole file. *len gets the size. 0 when the file cannot be read. */
+static uint64_t file_fnv1a(const char *path, size_t *len) {
+    *len = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint64_t h = 1469598103934665603ull;
+    unsigned char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+        for (size_t i = 0; i < n; i++) { h ^= buf[i]; h *= 1099511628211ull; }
+        *len += n;
+    }
+    fclose(f);
+    return h;
+}
+
 /* Deepest asset tree we will walk. A real assets/ directory is a handful of
    levels; anything past this is a loop we failed to detect or a tree nobody
    meant to embed. */
@@ -851,6 +869,13 @@ static void emit_asset_dir(const char *abs, const char *logical,
         }
         if (!S_ISREG(lst.st_mode)) continue;      /* fifo, device, socket */
         int id = (*n)++;
+        /* .incbin reads the file when the TU compiles, so its bytes are not
+           in the C text the object is rebuilt on. The digest is: an edited
+           asset changes vyto_assets.c, which recompiles it and relinks. */
+        size_t alen = 0;
+        uint64_t adig = file_fnv1a(full, &alen);
+        sb_printf(decls, "/* asset %d: %zu bytes, digest %016llx */\n",
+                  id, alen, (unsigned long long)adig);
         sb_printf(decls,
             "__asm__(\n"
             "  \".section .rodata\\n\"\n"
@@ -2379,19 +2404,25 @@ int main(int argc, char **argv) {
     /* ---- --with-assets: embed the app's data dirs (assets/conf/storage) ----
        Generate a C TU of .incbin blobs that register into the runtime VFS at
        startup, compile it, and add it to the link. Skipped for freestanding
-       (no hosted constructors). Regenerated every build (cheap) so added or
-       edited assets are picked up; if nothing to embed, no TU is produced. */
+       (no hosted constructors). Regenerated every build: the text carries
+       every asset's path and content digest and the compile command, so an
+       added, removed or edited asset, or a new compiler, recompiles it
+       (asset_edit_rebuilds); if nothing to embed, no TU is produced. */
     if (with_assets && !freestanding) {
         const char *src = gen_asset_source(dir_of(entry->path));
         if (src) {
             const char *acpath = arena_printf(&g_arena, "%s/vyto_assets.c", cache);
             const char *aopath = arena_printf(&g_arena, "%s/vyto_assets%s.o", cache, osuf);
+            char *cmdline = arena_printf(&g_arena, "%s %s%s%s -w -I%s -I%s -c -o %s %s", cc,
+                                         opt, san, fsflags, rtdir, cache, aopath, acpath);
+            /* the command is in the text too, so a new --cc or flag set
+               recompiles it, as it does every other object */
+            src = arena_printf(&g_arena, "%s/* command digest %016llx */\n", src,
+                               (unsigned long long)fnv1a(cmdline, strlen(cmdline)));
             bool achanged = false;
             if (!write_if_changed(acpath, src, strlen(src), &achanged))
                 fatal("cannot write %s", acpath);
             if (achanged || !file_exists(aopath) || file_mtime(acpath) > file_mtime(aopath)) {
-                char *cmdline = arena_printf(&g_arena, "%s %s%s%s -w -I%s -I%s -c -o %s %s", cc,
-                                             opt, san, fsflags, rtdir, cache, aopath, acpath);
                 if (run_cmd(cmdline, verbose) != 0) fatal("asset embedding failed to compile");
                 relink = true;
             }

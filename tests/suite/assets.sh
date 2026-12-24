@@ -38,6 +38,37 @@ else
 fi
 rm -rf "$asset_dir"
 
+# --- --with-assets: an edited asset reaches the next build ---
+#
+# The asset object .incbin's each file by path, so its bytes are not in the C
+# text the object was rebuilt on: an edit left the old bytes in every later
+# binary, silently. The generated source now carries each asset's digest.
+# Same length and the old mtime restored, so only the content can tell.
+# Fault-injected: without the digest line the second build prints "one".
+edit_dir=tests/tmp/assetedit
+rm -rf "$edit_dir"
+mkdir -p "$edit_dir/assets"
+printf 'one' > "$edit_dir/assets/msg.txt"
+cat > "$edit_dir/main.vt" <<'EDITEOF'
+import { assetBytes } from "vyto/asset";
+fn main() {
+    let b = assetBytes("assets/msg.txt");
+    print(strbytes(b, b.len));
+}
+EDITEOF
+first=$(./vytoc build "$edit_dir/main.vt" -o "$edit_dir/app" --with-assets >/dev/null 2>&1 && "$edit_dir/app")
+touch -r "$edit_dir/assets/msg.txt" "$edit_dir/stamp"
+printf 'two' > "$edit_dir/assets/msg.txt"
+touch -r "$edit_dir/stamp" "$edit_dir/assets/msg.txt"
+second=$(./vytoc build "$edit_dir/main.vt" -o "$edit_dir/app" --with-assets >/dev/null 2>&1 && "$edit_dir/app")
+if [ "$first" = "one" ] && [ "$second" = "two" ]; then
+    echo "PASS asset_edit_rebuilds"
+else
+    echo "FAIL asset_edit_rebuilds (first '$first', after the edit '$second')"
+    fail=1
+fi
+rm -rf "$edit_dir"
+
 # --- vt_vfs_get_exact: a suffix must NOT reach an embedded asset ---
 #
 # vt_vfs_get matches when the registered key is a path-component tail of the
