@@ -1,0 +1,37 @@
+// HttpPool.maxHostConnections, for tests/suite/http_pool.sh: N requests to
+// one URL on one pool, all added at once, then run to completion.
+//
+//     http_pool_cap URL N CAP fresh|reuse TIMEOUT_MS
+//
+// CAP 0 leaves the pool unlimited; fresh sends each request on a connection
+// of its own (atMostOnce). Prints "ok=A failed=B unsent=C": C of the failures
+// never left the pool (sent() == SENT_NONE), then the first failure's reason.
+import { HttpPool, http_get, SENT_NONE } from "vyto/net/http";
+import { exit } from "vyto/os";
+
+fn main() {
+    let a = args();
+    if (a.len != 5) { print("usage: http_pool_cap URL N CAP fresh|reuse TIMEOUT_MS"); exit(2); }
+    let n = a[1].to_int_or(0);
+    let pool = new HttpPool();
+    if (a[2].to_int_or(0) > 0) { pool = pool.maxHostConnections(a[2].to_int_or(0)); }
+    for (let i in 0..n) {
+        let q = http_get(a[0]).timeoutMs(a[4].to_int_or(10000));
+        if (a[3] == "fresh") { q = q.atMostOnce(); }
+        if (pool.add(q) < 0) { print("could not queue"); exit(1); }
+    }
+    let ok = 0;
+    let bad = 0;
+    let unsent = 0;
+    let why = "";
+    for (let r in pool.runAll(100)) {
+        if (r.resp.status() == 200 && r.resp.text() == "ok") { ok += 1; }
+        else {
+            bad += 1;
+            if (r.resp.sent() == SENT_NONE) { unsent += 1; }
+            if (why == "") { why = `{r.resp.status()} {r.resp.error()}`; }
+        }
+    }
+    print(`ok={ok} failed={bad} unsent={unsent}`);
+    if (why != "") { print("first failure: " + why); }
+}

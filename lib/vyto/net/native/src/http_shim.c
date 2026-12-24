@@ -393,6 +393,13 @@ HttpMulti *http_multi_new(void) {
     return hm;
 }
 
+/* At most n connections to one host (0: no limit, curl's default). Transfers
+   past it wait inside curl for a connection to come free. */
+int http_multi_max_host(HttpMulti *hm, int n) {
+    if (!hm || n < 0) return -1;
+    return curl_multi_setopt(hm->m, CURLMOPT_MAX_HOST_CONNECTIONS, (long)n) == CURLM_OK ? 0 : -1;
+}
+
 static void multi_track(HttpMulti *hm, CURL *curl) {
     if (hm->n == hm->cap) {
         int want = hm->cap ? hm->cap * 2 : 8;
