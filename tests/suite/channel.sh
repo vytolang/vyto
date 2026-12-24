@@ -93,13 +93,16 @@ if command -v Xvfb >/dev/null 2>&1 && ./vytoc build $chf/gui_probe.vt -o "$cd_/g
     "$cd_/srv" > /dev/null 2>&1 & sp=$!
     i=0; until [ "$(tr -d '\n' < "$VYTO_CHANNEL_DIR/vyto-test/test.chan" 2>/dev/null | sed 's/.*"pid":\([0-9]*\).*/\1/')" = "$sp" ] ||
         [ $i -ge 200 ]; do sleep 0.05; i=$((i + 1)); done
-    Xvfb -displayfd 3 -screen 0 800x600x24 -nolisten tcp 3>"$cd_/dpy" >/dev/null 2>&1 & xp=$!
+    Xvfb -displayfd 3 -screen 0 800x600x24 -nolisten tcp 3>"$cd_/dpy" >"$cd_/xvfb.log" 2>&1 & xp=$!
     i=0; while [ ! -s "$cd_/dpy" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
     got=$(DISPLAY=":$(cat "$cd_/dpy")" timeout 15 "$cd_/gui_probe" 2>&1)
     kill $sp $xp 2>/dev/null; wait $sp $xp 2>/dev/null
     if [ "$got" = "state: true
 push: hello gui
-window closed" ]; then echo "PASS channel_gui"; else echo "FAIL channel_gui (got: $got)"; fail=1; fi
+window closed" ]; then echo "PASS channel_gui"; else
+        echo "FAIL channel_gui (got: $got; display :$(cat "$cd_/dpy"))"; fail=1
+        sed 's/^/  xvfb: /' "$cd_/xvfb.log" | tail -20
+    fi
 else
     echo "SKIP channel_gui (no Xvfb)"
 fi
