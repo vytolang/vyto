@@ -397,12 +397,14 @@ export class Insert extends Query {
     cols: string[];
     rowVals: Value[];
     orIgnore: bool;
+    retCol: string;     // "" = no RETURNING
 
     fn init(tbl: string) {
         super.init(tbl);
         this.cols = [];
         this.rowVals = [];
         this.orIgnore = false;
+        this.retCol = "";
     }
 
     builder fn set(col: string, v: Value) {
@@ -411,10 +413,21 @@ export class Insert extends Query {
         return this;
     }
 
-    // INSERT OR IGNORE / INSERT IGNORE — spelled differently per engine, so the
-    // flag is stored and rendered rather than written by the caller.
+    // INSERT OR IGNORE / INSERT IGNORE / ON CONFLICT DO NOTHING — spelled
+    // differently per engine, so the flag is stored and rendered rather than
+    // written by the caller.
     builder fn ignore() {
         this.orIgnore = true;
+        return this;
+    }
+
+    // Return `col` of the inserted row, read with Db.all(q).first(); "*"
+    // returns every column. The way to get a generated key on PostgreSQL,
+    // where lastInsertId() is always 0 (vyto/db/pgsql). SQLite has RETURNING
+    // too (3.35+). MySQL has none, so rendering this for it panics: there,
+    // use lastInsertId().
+    builder fn returning(col: string) {
+        this.retCol = col;
         return this;
     }
 
@@ -424,11 +437,14 @@ export class Insert extends Query {
         if (this.cols.len == 0) {
             panic("vyto/db: insert into '" + this.tbl + "' with no columns set");
         }
+        if (this.retCol != "" && d.name() == "mysql") {
+            panic("vyto/db: MySQL has no INSERT ... RETURNING; use lastInsertId()");
+        }
         let sb = new StringBuilder(128);
         sb.append("INSERT ");
         if (this.orIgnore) {
             if (d.name() == "mysql") { sb.append("IGNORE "); }
-            else { sb.append("OR IGNORE "); }
+            else if (d.name() == "sqlite") { sb.append("OR IGNORE "); }
         }
         sb.append("INTO ").append(d.quoteIdent(this.tbl)).append(" (");
         let i = 0;
@@ -445,6 +461,9 @@ export class Insert extends Query {
             j += 1;
         }
         sb.append(")");
+        if (this.orIgnore && d.name() == "postgres") { sb.append(" ON CONFLICT DO NOTHING"); }
+        if (this.retCol == "*") { sb.append(" RETURNING *"); }
+        else if (this.retCol != "") { sb.append(" RETURNING ").append(d.quoteIdent(this.retCol)); }
         return sb.toString();
     }
 }

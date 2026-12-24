@@ -123,11 +123,14 @@ export class Cursor {
     err: string;
     code: int;
     done: bool;
+    shape: int;     // st.shape when `names` was read
 
     fn init(cn: Conn, st: Stmt, names: string[]) {
         this.cn = cn;
         this.st = st;
         this.names = names;
+        this.shape = 0;
+        if (st != null) { this.shape = st.shape; }
         this.cur = absentRow();
         this.err = "";
         this.code = DBERR_NONE;
@@ -144,7 +147,10 @@ export class Cursor {
         if (this.done || this.st == null) { return false; }
         let s = this.st.step();
         if (s == STEP_ROW) {
-            this.names = namesAtFirstRow(this.st, this.names);
+            if (this.names.len == 0 || this.st.shape != this.shape) {
+                this.names = columnNamesOf(this.st);
+                this.shape = this.st.shape;
+            }
             this.cur = snapshot(this.st, this.names);
             return true;
         }
@@ -246,8 +252,8 @@ fn columnNamesOf(st: Stmt): string[] {
     return names;
 }
 
-// The column names, re-read at the first row when the prepare could not give
-// them.
+// The column names are re-read at a row when the prepare could not give them,
+// or when the statement's shape changed since they were read (Stmt.shape).
 //
 // Every driver here reports its columns from prepare, which is what lets raw()
 // and rawCursor() name them before the first step() — except that MySQL's
@@ -261,10 +267,11 @@ fn columnNamesOf(st: Stmt): string[] {
 // `names`, so zero names means zero CELLS, and the caller sees a row that
 // exists and is empty. That is a silent wrong answer, which is why this is
 // re-read rather than left to the caller to notice.
-fn namesAtFirstRow(st: Stmt, names: string[]): string[] {
-    if (names.len > 0) { return names; }
-    return columnNamesOf(st);
-}
+//
+// The shape case is PostgreSQL's: a table altered between two runs of a cached
+// statement makes the server refuse it (0A000), the driver re-prepares it, and
+// the rows that follow have the new columns. Names read before that would
+// label them wrongly, or drop the new ones.
 
 // Whether a statement changes the shape of something a prepared statement may
 // have been compiled against.
@@ -386,11 +393,15 @@ export class Db {
 
         let r = new Result();
         r.names = columnNamesOf(st);
+        let shape = st.shape;
         let running = true;
         while (running) {
             let s = st.step();
             if (s == STEP_ROW) {
-                r.names = namesAtFirstRow(st, r.names);
+                if (r.names.len == 0 || st.shape != shape) {
+                    r.names = columnNamesOf(st);
+                    shape = st.shape;
+                }
                 r.rows.push(snapshot(st, r.names));
             } else {
                 if (s == STEP_ERR) {
@@ -663,13 +674,25 @@ export class Db {
     // here, and silently making it a no-op would let an inner rollback discard
     // the outer transaction's work — a data-loss bug that looks like it worked.
     // Savepoints are the real answer to nesting and are deliberately not in v1.
+    //
+    // A BEGIN that fails (the connection is gone) gives a Tx that is already
+    // finished, with ok() false and the reason in error(): code that checks
+    // ok() stops there, and statements it runs anyway are not in a
+    // transaction it can commit, so commit() says false rather than
+    // reporting a COMMIT of work that was never transactional.
     fn begin(): Tx {
         if (this.cn.inTx()) {
             panic("vyto/db: a transaction is already open on this connection");
         }
-        this.cn.execRaw("BEGIN");
+        let t = new Tx(this.cn);
+        if (!this.cn.execRaw("BEGIN")) {
+            t.err = this.cn.errorMessage();
+            if (t.err == "") { t.err = "BEGIN failed"; }
+            t.finished = true;
+            return t;
+        }
         this.cn.setInTx(true);
-        return new Tx(this.cn);
+        return t;
     }
 
     // ---- teardown ----------------------------------------------------------

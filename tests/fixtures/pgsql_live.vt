@@ -85,6 +85,16 @@ fn main() {
     twoCursors(db);
     returningClause(db);
 
+    // A second connection, for what only two sessions can show.
+    let other = new Db(pgsql(dsn).applicationName("vyto-live-test-2"));
+    checkBool("a second connection", other.ok());
+    other.execRaw("SET search_path TO " + SCHEMA);
+    skipLocked(db, other);
+    claimWithCte(db, other);
+    bigintArrays(db);
+    ddlFromAnotherSession(db, other);
+    other.close();
+
     checkBool("scratch schema dropped", db.execRaw("DROP SCHEMA " + SCHEMA + " CASCADE"));
     db.close();
     checkBool("closed", !db.isOpen());
@@ -309,4 +319,99 @@ fn returningClause(db: Db) {
     check("one row", str(r.len()), "1");
     checkBool("carrying a generated key", r.first().getInt("id") > 0);
     check("lastInsertId is 0, as documented", str(db.lastInsertId()), "0");
+}
+
+fn ids(r: Result): string {
+    let out = "";
+    let i = 0;
+    while (i < r.len()) {
+        if (i > 0) { out = out + ","; }
+        out = out + str(r.at(i).getInt("id"));
+        i += 1;
+    }
+    return out;
+}
+
+fn skipLocked(a: Db, b: Db) {
+    print("---- FOR UPDATE SKIP LOCKED across two sessions ----");
+
+    // What a job queue's claim rests on: a row one session has locked is
+    // passed over by the other instead of making it wait.
+    a.execRaw("CREATE TABLE jobs (id bigserial PRIMARY KEY, state text NOT NULL DEFAULT 'pending')");
+    a.execRaw("INSERT INTO jobs (state) SELECT 'pending' FROM generate_series(1, 4)");
+    let pick = "SELECT id FROM jobs WHERE state = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED";
+
+    let ta = a.begin();
+    let ra = a.raw(pick, []);
+    check("the first session takes row 1", ids(ra), "1");
+    let tb = b.begin();
+    let rb = b.raw(pick, []);
+    check("the second skips it and takes row 2", ids(rb), "2");
+    checkBool("first commits", ta.commit());
+    checkBool("second commits", tb.commit());
+
+    let tc = b.begin();
+    check("after both commit, row 1 is free again", ids(b.raw(pick, [])), "1");
+    checkBool("rolled back", tc.rollback());
+}
+
+fn claimWithCte(a: Db, b: Db) {
+    print("---- a claim as one statement: CTE + UPDATE ... RETURNING ----");
+
+    // One round trip that picks, locks, marks and returns the claimed rows.
+    // Two sessions claiming at once get disjoint rows.
+    let claim = "WITH c AS (SELECT id FROM jobs WHERE state = 'pending' ORDER BY id"
+              + " LIMIT $1 FOR UPDATE SKIP LOCKED)"
+              + " UPDATE jobs j SET state = $2 FROM c WHERE j.id = c.id RETURNING j.id";
+    let ta = a.begin();
+    let ra = a.raw(claim, [dbInt(2), dbText("a")]);
+    checkBool("the claim ran", ra.ok());
+    if (!ra.ok()) { print("  " + ra.error()); }
+    check("the first session claimed two rows", str(ra.len()), "2");
+    check("and the update counted them", str(ra.affected), "2");
+    let rb = b.raw(claim, [dbInt(5), dbText("b")]);
+    check("the second claimed only what was left", ids(rb), "3,4");
+    checkBool("first commits", ta.commit());
+    let states = a.raw("SELECT string_agg(state, '' ORDER BY id) AS s FROM jobs", []);
+    check("every row was claimed exactly once", states.first().getStr("s"), "aabb");
+}
+
+fn bigintArrays(db: Db) {
+    print("---- bigint[] both ways ----");
+
+    db.execRaw("CREATE TABLE ba (id int PRIMARY KEY, xs bigint[])");
+    let w = db.raw("INSERT INTO ba VALUES (1, $1::bigint[])", [dbText("{1,9007199254740993,-5}")]);
+    checkBool("a bigint[] bound as text", w.ok());
+    let r = db.raw("SELECT xs, xs[2] AS second, cardinality(xs) AS n FROM ba", []);
+    check("comes back in array syntax", r.first().getStr("xs"), "{1,9007199254740993,-5}");
+    check("an element past 2^53 is exact", str(r.first().getInt("second")), "9007199254740993");
+    check("cardinality", str(r.first().getInt("n")), "3");
+    let any = db.raw("SELECT count(*)::int AS c FROM ba WHERE $1 = ANY(xs)", [dbInt(-5)]);
+    check("= ANY(array) with a bound int", str(any.first().getInt("c")), "1");
+}
+
+fn ddlFromAnotherSession(a: Db, b: Db) {
+    print("---- a migration run by another session ----");
+
+    // The cached-plan retry again, but with the ALTER on a different
+    // connection: what happens when a migration runs while a server is up.
+    // No flush on this side can help, so only the driver's retry does.
+    a.execRaw("CREATE TABLE live (id int PRIMARY KEY, a text)");
+    a.raw("INSERT INTO live VALUES (1, 'x')", []);
+    let sql = "SELECT * FROM live ORDER BY id";
+    check("two columns", str(a.raw(sql, []).columnNames().len), "2");
+    checkBool("the other session adds a column", b.execRaw("ALTER TABLE live ADD COLUMN b text DEFAULT 'new'"));
+    let after = a.raw(sql, []);
+    checkBool("the cached statement still works", after.ok());
+    if (!after.ok()) { print("  " + after.error()); }
+    check("and sees three columns", str(after.columnNames().len), "3");
+    check("named and filled from the new shape", after.first().getStr("b"), "new");
+    let c = a.rawCursor(sql, []);
+    checkBool("a cursor over it", c.next());
+    check("reads the new column too", c.row().getStr("b"), "new");
+    c.close();
+    checkBool("the other session drops a column", b.execRaw("ALTER TABLE live DROP COLUMN a"));
+    let dropped = a.raw(sql, []);
+    check("and the cached statement follows", str(dropped.columnNames().len), "2");
+    check("with the right names", dropped.columnNames()[1], "b");
 }

@@ -92,6 +92,24 @@ fn main() {
     check("where raw renumbered", select("t").whereRaw("(a = ? OR b = ?)", vr).render(pgDialect()),
           "SELECT * FROM \"t\" WHERE (a = $1 OR b = $2)");
 
+    // A generated key: RETURNING on PostgreSQL and SQLite. INSERT-or-skip is
+    // spelled three ways.
+    check("insert returning/postgres",
+          insert("users").set("name", dbText("ada")).returning("id").render(pgDialect()),
+          "INSERT INTO \"users\" (\"name\") VALUES ($1) RETURNING \"id\"");
+    check("insert returning/sqlite",
+          insert("users").set("name", dbText("ada")).returning("id").render(sqliteDialect()),
+          "INSERT INTO \"users\" (\"name\") VALUES (?) RETURNING \"id\"");
+    check("insert returning */postgres",
+          insert("t").set("k", dbInt(1)).returning("*").render(pgDialect()),
+          "INSERT INTO \"t\" (\"k\") VALUES ($1) RETURNING *");
+    check("insert ignore/sqlite", insert("t").set("k", dbInt(1)).ignore().render(sqliteDialect()),
+          "INSERT OR IGNORE INTO \"t\" (\"k\") VALUES (?)");
+    check("insert ignore/postgres", insert("t").set("k", dbInt(1)).ignore().render(pgDialect()),
+          "INSERT INTO \"t\" (\"k\") VALUES ($1) ON CONFLICT DO NOTHING");
+    check("insert ignore/mysql", insert("t").set("k", dbInt(1)).ignore().render(mysqlDialect()),
+          "INSERT IGNORE INTO `t` (`k`) VALUES (?)");
+
     print("");
     print("---- update binds SET before WHERE, whatever the call order ----");
     // .where() is written FIRST here. If params() returned them in call order,
@@ -171,6 +189,9 @@ fn main() {
     check("injection stored verbatim",
           db.one(select("users").where("name", dbText(evil))).getStr("name"), evil);
     checkBool("table survived", db.all(select("users")).ok());
+    let ret = db.all(insert("users").set("name", dbText("rita")).returning("id"));
+    checkBool("RETURNING runs on sqlite", ret.ok() && ret.len() == 1);
+    check("and gives the key lastInsertId gives", str(ret.first().getInt("id")), str(db.lastInsertId()));
 
     print("");
     print("---- all five value kinds round-trip ----");
@@ -282,6 +303,11 @@ fn main() {
     check("missing file code", dberr_name(missing.errorCode()), "open");
     let onClosed = missing.all(select("users"));
     check("query on closed connection", dberr_name(onClosed.errorCode()), "closed");
+    // A BEGIN that cannot run gives a Tx that says so, and commits nothing.
+    let deadTx = missing.begin();
+    checkBool("begin on closed connection is not ok", !deadTx.ok() && deadTx.error() != "");
+    checkBool("its commit reports false", !deadTx.commit());
+    checkBool("the connection is not left in a transaction", !missing.conn().inTx());
 
     // More than SQLite's default 10 attached databases (sqlite_config.h
     // raises it), read together through one connection.

@@ -139,6 +139,7 @@ export class PgStmt extends Stmt {
         // super — same as SqliteStmt.init (sqlite.vt:90-94).
         this.sql = sql;
         this.busy = false;
+        this.shape = 0;
         this.sess = sess;
         this.id = id;
         this.name = name;
@@ -232,6 +233,7 @@ export class PgStmt extends Stmt {
             if (m.kind == B_ROW_DESC) {
                 // A re-describe after the cached-plan retry; take the new shape.
                 this.cols = decodeRowDescription(m.body);
+                this.shape += 1;
                 continue;
             }
             if (m.kind == B_NO_DATA) { continue; }
@@ -249,7 +251,14 @@ export class PgStmt extends Stmt {
                 // a transparent retry.
                 if (e.sqlstate == "0A000" && !this.retried) {
                     this.retried = true;
-                    if (this.sess.readToReady() && this.reprepare()) {
+                    // readToReady ends this execution, so the wire is given back
+                    // before re-preparing: closeStatement and prepare drain any
+                    // statement still holding it, and draining one that has
+                    // nothing more coming waits on the socket until the read
+                    // timeout, which then closes the connection.
+                    let synced = this.sess.readToReady();
+                    this.sess.releaseWire(this.id);
+                    if (synced && this.reprepare()) {
                         this.sess.clearError();
                         if (this.beginExecute()) { continue; }
                     }
@@ -305,6 +314,7 @@ export class PgStmt extends Stmt {
         if (!p.ok) { return false; }
         this.cols = p.cols;
         this.paramOids = p.paramOids;
+        this.shape += 1;
         return true;
     }
 
