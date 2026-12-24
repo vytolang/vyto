@@ -1,0 +1,37 @@
+// A server for tests/suite/server_signal.sh: /slow answers after `ms`
+// milliseconds (blocking its worker, as a slow handler does), / at once.
+//
+//     server_signal_drain single|prefork PORT_FILE
+//
+// /live answers this worker's open connection count. The script sends
+// SIGTERM or SIGINT while /slow is running: the response
+// must still arrive, and the process must then exit 0 on its own.
+import { server } from "vyto/net/server";
+import { socket_listen_on } from "vyto/net/socket";
+import { sleepMs } from "vyto/util/time";
+import { exit } from "vyto/os";
+
+fn main() {
+    let a = args();
+    if (a.len != 2) { print("usage: server_signal_drain single|prefork PORT_FILE"); exit(2); }
+    let probe = socket_listen_on("127.0.0.1", 0, 1);
+    if (probe == null) { print("no port"); exit(1); }
+    let port = probe.localPort();
+    probe.close();
+    let s = server(port).bindHost("127.0.0.1").withDrainMs(5000);
+    s.get("/", (req, res) => { res.text(200, "ok"); });
+    // this worker's open connections, this one included: lets the script
+    // wait until a half-sent request is really held, not just queued
+    s.get("/live", (req, res) => { res.text(200, `{s.liveConns()}`); });
+    let mark = a[1] + ".slow";       // written as /slow starts: the script waits for it
+    s.get("/slow", (req, res) => {
+        let _ = writefile(mark, "in\n");
+        sleepMs(req.queryParam("ms").to_int_or(2000));
+        res.text(200, "slow done");
+    });
+    if (!writefile(a[1], `{port}\n`)) { exit(1); }
+    let ok = false;
+    if (a[0] == "prefork") { ok = s.withWorkers(2).run(); } else { ok = s.runSingle(); }
+    print(`server returned {ok}`);
+    if (!ok) { exit(1); }
+}

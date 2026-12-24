@@ -144,14 +144,21 @@ normalisation happen before routing. `Transfer-Encoding` is still refused with
 501 rather than mis-framed — deliberately, since guessing at framing is the
 request-smuggling class of bug.
 
+**Signals** (2026-12-24). `run()` and `runSingle()` drain on `SIGTERM` and
+`SIGINT`: the listener closes, connections idle between requests close at
+once, and requests in progress finish within `withDrainMs()` (10 s), then the
+call returns true. Under `run()` the supervisor stops re-forking, sends each
+worker `SIGTERM`, and waits for them (killing what is left past the budget
+plus 2 s). Repeated `SIGTERM`s are one stop, since a service manager may
+signal every process; a second `SIGINT` (Ctrl+C twice) ends the drain at
+once. `withSignalDrain(false)` keeps the default actions. A server stepped
+from an app's own loop (`start()` + `step()`) installs nothing, so the app
+keeps its signals; `drainOnSignals()` opts in. A worker's buffered log lines
+are flushed before it exits (they used to be lost when stdout was a file).
+`tests/suite/server_signal.sh` checks all of it.
+
 What is genuinely still missing, and each is core:
 
-- **Signal handling.** `stop()` drains — closes the listener and any
-  kept-alive connection idle between requests at once, finishes what is in
-  flight within `withDrainMs()` — but nothing triggers it from outside the
-  process, so `SIGTERM` still kills workers where they stand. The self-pipe
-  shim it needs exists (`vyto/os/reactor`'s `onSignal`); it is not wired in.
-  This is the biggest gap.
 - **Chunked request bodies** (501, above).
 - **TLS.** Terminate upstream.
 - **Cross-worker aggregation.** Pre-fork workers share nothing, so `ServerStats`

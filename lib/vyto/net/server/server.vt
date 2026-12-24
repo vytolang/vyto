@@ -61,6 +61,7 @@ import { Logger, logger } from "vyto/util/log";
 // compile-time constant cannot answer.
 import { file_open, file_exists } from "vyto/io/file";
 import { getenv, hasEnv } from "vyto/os";
+import { signal_watch, signal_take, SIGTERM, SIGINT } from "vyto/os/signal";
 
 #link "ws2_32" if "windows"
 
@@ -72,9 +73,11 @@ import { getenv, hasEnv } from "vyto/os";
 extern "C" {
     fn vt_srv_fork(): i32;
     fn vt_srv_waitpid(pid: i32, options: i32): i32;
+    fn vt_srv_kill(pid: i32, sig: i32): i32;
+    fn vt_srv_wnohang(): i32;
     fn vt_srv_cores(): i64;
     fn vt_srv_is_windows(): i32;
-    fn _exit(code: i32);
+    fn vt_srv_worker_exit(code: i32);
 
     // Static files. The length comes from lseek(SEEK_END) rather than fstat
     // DELIBERATELY: fstat needs a `struct stat` marshalled across the FFI
@@ -686,6 +689,14 @@ const PUMP_DEAD: int = 2;   // close the connection
 const CRASH_FAST_MS: int = 1000;
 const CRASH_GIVE_UP: int = 10;
 const CRASH_BACKOFF_MIN_MS: int = 100;
+
+// How often a supervisor that drains on signals looks for one between reaps:
+// waitpid restarts after a signal handler, so it cannot block on it.
+const SUPERVISOR_POLL_MS: int = 100;
+
+// A stopping supervisor waits this long past the drain budget for its
+// workers before it kills what is left.
+const STOP_GRACE_MS: int = 2000;
 const CRASH_BACKOFF_MAX_MS: int = 5000;
 
 class Conn {
@@ -1624,6 +1635,19 @@ export class Server {
     // it stops accepting and finishes what is in flight, up to this long.
     drain_ms: int;
 
+    // Signals. run() and runSingle() -- where the server IS the program --
+    // install counting handlers for SIGTERM and SIGINT (withSignalDrain,
+    // default on), and step() turns one into stop(): a SIGTERM drains, and so
+    // does a first SIGINT; a second SIGINT ends the drain at once (Ctrl+C
+    // twice). Repeated SIGTERMs are one stop, because a service manager may
+    // send one to the supervisor and one to each worker. An app that steps the
+    // server from its own loop keeps its own signals: start() installs nothing
+    // (call drainOnSignals() to opt in).
+    sig_drain: bool;
+    signals_on: bool;
+    sigints: int;
+    drain_force: bool;
+
     // True once the reactor has stopped accepting. Read by drive(), which must
     // answer Connection: close while draining — keeping a connection alive
     // during a drain is how a drain never finishes.
@@ -1678,6 +1702,10 @@ export class Server {
         this.stats = new ServerStats();
         this.drain_ms = 10000;
         this.draining = false;
+        this.sig_drain = true;
+        this.signals_on = false;
+        this.sigints = 0;
+        this.drain_force = false;
         this.crash_fast_ms = CRASH_FAST_MS;
         this.crash_give_up = CRASH_GIVE_UP;
         this.crash_backoff_max_ms = CRASH_BACKOFF_MAX_MS;
@@ -2496,6 +2524,36 @@ export class Server {
         return true;
     }
 
+    // A SIGTERM or SIGINT since the last step: stop (drain); a second SIGINT
+    // ends the drain now. Called by step() when signals are on.
+    fn take_signals() {
+        let term = signal_take(SIGTERM);
+        let intr = signal_take(SIGINT);
+        if (term + intr == 0) { return; }
+        this.sigints += intr;
+        if (this.running) {
+            this.log.info("signal received: stopping (drain budget " + str(this.drain_ms) + "ms)");
+            this.running = false;
+        }
+        if (this.sigints >= 2 && !this.drain_force) {
+            this.drain_force = true;
+            this.log.warn("second interrupt: closing every connection now");
+            if (this.rx != null && this.draining) { this.rx.drain_until = 0; }
+        }
+    }
+
+    // Install the SIGTERM/SIGINT handlers now, for a server stepped from an
+    // app's own loop that wants run()'s behaviour. False where signals cannot
+    // be routed (Windows).
+    fn drainOnSignals(): bool {
+        this.signals_on = signal_watch(SIGTERM) && signal_watch(SIGINT);
+        return this.signals_on;
+    }
+
+    fn arm_signals() {
+        if (this.sig_drain) { let _ = this.drainOnSignals(); }
+    }
+
     fn fd_opened(fd: int) { if (this.fd_add != null) { this.fd_add(fd); } }
     fn fd_closed(fd: int) { if (this.fd_drop != null) { this.fd_drop(fd); } }
 
@@ -2512,9 +2570,11 @@ export class Server {
         let poll = rx.poll;
         let max_conns = rx.max_conns;
         let blocked = rx.blocked;
+        if (this.signals_on) { this.take_signals(); }
         if (!this.running && !this.draining) {
             this.draining = true;
             rx.drain_until = mono_ms() + this.drain_ms;
+            if (this.drain_force) { rx.drain_until = 0; }
             // Stop accepting first. The listener has to leave the PollSet
             // too, or every wakeup reports it readable and the loop spins
             // on a listener nobody will accept from.
@@ -3212,6 +3272,7 @@ export class Server {
     // core. The right mode for tests, for a debugger, and for anything not
     // CPU-bound.
     fn runSingle(): bool {
+        this.arm_signals();
         this.listener = socket_listen_on(this.host, this.port, this.backlog);
         if (this.listener == null) { return false; }
         this.port = this.listener.localPort();
@@ -3288,11 +3349,15 @@ export class Server {
         this.port = probe.localPort();
         probe.close();
 
+        // Before the first fork: a worker inherits the handlers, so a SIGTERM
+        // that reaches it before its reactor starts is counted, not fatal.
+        this.arm_signals();
+
         let kids: int[] = [];
         let born: int[] = [];          // fork time per worker, for the backoff
         for (let i in 0..n) {
             let pid = fork() as int;
-            if (pid == 0) { this.worker_main(); _exit(0 as i32); }
+            if (pid == 0) { this.worker_main(); vt_srv_worker_exit(0 as i32); }
             if (pid < 0) { break; }
             kids.push(pid);
             born.push(mono_ms());
@@ -3313,7 +3378,16 @@ export class Server {
 
         this.running = true;
         while (this.running) {
-            let dead = waitpid(-1 as i32, null, 0 as i32) as int;
+            if (this.signals_on && signal_take(SIGTERM) + signal_take(SIGINT) > 0) {
+                return this.stop_workers(kids);
+            }
+            let dead = -1;
+            if (this.signals_on) {
+                dead = waitpid(-1 as i32, null, vt_srv_wnohang()) as int;
+                if (dead == 0) { sleepMs(SUPERVISOR_POLL_MS); continue; }
+            } else {
+                dead = waitpid(-1 as i32, null, 0 as i32) as int;
+            }
             if (dead < 0) { break; }
 
             let lived = -1;
@@ -3350,7 +3424,7 @@ export class Server {
             }
 
             let pid = fork() as int;
-            if (pid == 0) { this.worker_main(); _exit(0 as i32); }
+            if (pid == 0) { this.worker_main(); vt_srv_worker_exit(0 as i32); }
             if (pid > 0) {
                 let slot = -1;
                 for (let i in 0..kids.len) {
@@ -3363,7 +3437,38 @@ export class Server {
         return true;
     }
 
+    // The supervisor's stop: no more re-forks, a SIGTERM to each worker (each
+    // drains its own connections), and a wait for all of them. Another signal
+    // to the supervisor meanwhile, or the drain budget plus STOP_GRACE_MS
+    // running out, kills what is left.
+    fn stop_workers(kids: int[]): bool {
+        this.running = false;
+        this.log.info("stopping: draining " + str(kids.len) + " workers");
+        for (let k in kids) { let _ = vt_srv_kill(k as i32, SIGTERM as i32); }
+        let left = kids.len;
+        let until = mono_ms() + this.drain_ms + STOP_GRACE_MS;
+        let killed = false;
+        while (left > 0) {
+            let dead = waitpid(-1 as i32, null, vt_srv_wnohang()) as int;
+            if (dead > 0) { left -= 1; continue; }
+            if (dead < 0) { break; }
+            let again = signal_take(SIGTERM) + signal_take(SIGINT) > 0;
+            if (!killed && (again || mono_ms() > until)) {
+                if (again) { this.log.warn("second signal: stopping workers now"); }
+                else { this.log.warn("workers still running past the drain budget: stopping them"); }
+                for (let k in kids) { let _ = vt_srv_kill(k as i32, 9 as i32); }
+                killed = true;
+            }
+            sleepMs(20);
+        }
+        this.log.info("stopped");
+        return true;
+    }
+
     fn worker_main() {
+        // counts inherited from the supervisor are not this worker's
+        let _ = signal_take(SIGTERM);
+        let _ = signal_take(SIGINT);
         let lis = socket_listen_reuseport(this.host, this.port, this.backlog);
         if (lis == null) { return; }
         this.reactor(lis, this.max_conns);
@@ -3411,13 +3516,16 @@ export class Server {
     // return. The budget is withDrainMs(); past it, remaining connections are
     // dropped and that is logged rather than silent.
     //
-    // NOTE there is no signal handling yet, so nothing triggers this from
-    // OUTSIDE the process — a SIGTERM still kills the workers where they
-    // stand. Usable today from a handler, or from an embedding process that
-    // runs runSingle() itself. See local/docs/HTTP.md P1.
+    // From outside the process: run() and runSingle() drain on SIGTERM and
+    // SIGINT (see sig_drain). A stepped server: drainOnSignals().
     fn stop() { this.running = false; }
 
     fn withDrainMs(ms: int): Server { this.drain_ms = ms; return this; }
+
+    // Whether run() and runSingle() install the SIGTERM/SIGINT handlers that
+    // drain (default true). Off: the signals keep their default action, and
+    // the process dies where it stands.
+    fn withSignalDrain(on: bool): Server { this.sig_drain = on; return this; }
 
     // fast_ms: a worker dying sooner than this never got as far as serving.
     // give_up: consecutive fast deaths before the supervisor stops.
@@ -3451,11 +3559,6 @@ export fn server(port: int): Server { return new Server(port); }
 //   * chunked REQUEST bodies — currently 501. Mis-framing is request smuggling,
 //                          so refusing beats guessing. (Chunked RESPONSE bodies
 //                          ship: BodySource + res.sendStream, 2026-09-10.)
-//   * signals            — no SIGTERM/SIGINT handling, so stop()'s drain has no
-//                          trigger from outside the process. The self-pipe shim
-//                          this needs now EXISTS — vyto/os/reactor's
-//                          onSignal() — it is simply not wired into the reactor
-//                          loop below. HTTP.md P1, and the biggest gap left
 //   * TLS                — terminate upstream for v1. If it ever runs in
 //                          process it is core: it wraps the fd in the reactor
 //   * shared state       — pre-fork workers share nothing, so any cache and any

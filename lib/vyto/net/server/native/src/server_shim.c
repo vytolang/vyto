@@ -9,7 +9,7 @@
 
    Windows arm:
      vt_srv_fork / vt_srv_waitpid   -1: pre-fork is POSIX-only. Server.run()
-                                    falls back to one reactor (runSingle).
+     vt_srv_kill / vt_srv_wnohang   falls back to one reactor (runSingle).
      vt_srv_cores                   GetSystemInfo's processor count
      vt_srv_open / vt_srv_lseek     _open(_O_BINARY) and _lseeki64
      vt_srv_sendfile                a read from the file and one send(); what
@@ -27,6 +27,9 @@
 
 int32_t vt_srv_fork(void) { return -1; }
 int32_t vt_srv_waitpid(int32_t pid, int32_t options) { (void)pid; (void)options; return -1; }
+int32_t vt_srv_kill(int32_t pid, int32_t sig) { (void)pid; (void)sig; return -1; }
+int32_t vt_srv_wnohang(void) { return 0; }
+void vt_srv_worker_exit(int32_t code) { (void)code; }
 int64_t vt_srv_cores(void) { return 1; }
 int32_t vt_srv_open(const char *path) { (void)path; return -1; }
 int32_t vt_srv_close(int32_t fd) { (void)fd; return -1; }
@@ -44,9 +47,13 @@ int32_t vt_srv_is_windows(void) { return 0; }
 #include <io.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 int32_t vt_srv_fork(void) { return -1; }
 int32_t vt_srv_waitpid(int32_t pid, int32_t options) { (void)pid; (void)options; return -1; }
+int32_t vt_srv_kill(int32_t pid, int32_t sig) { (void)pid; (void)sig; return -1; }
+int32_t vt_srv_wnohang(void) { return 0; }
+void vt_srv_worker_exit(int32_t code) { _exit(code); }
 
 int64_t vt_srv_cores(void) {
     SYSTEM_INFO si;
@@ -76,14 +83,15 @@ int32_t vt_srv_is_windows(void) { return 1; }
 #else
 
 #define _GNU_SOURCE
+#include <stdio.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <signal.h>
 #ifdef __linux__
 #include <sys/sendfile.h>
 #include <sys/prctl.h>
-#include <signal.h>
 #else
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -110,6 +118,15 @@ int32_t vt_srv_fork(void) {
 #endif
 }
 int32_t vt_srv_waitpid(int32_t pid, int32_t options) { return (int32_t)waitpid((pid_t)pid, NULL, options); }
+/* For the supervisor's stop: forward the stop to each worker, and reap
+   without blocking so a signal of its own is noticed between reaps. */
+int32_t vt_srv_kill(int32_t pid, int32_t sig) { return (int32_t)kill((pid_t)pid, sig); }
+int32_t vt_srv_wnohang(void) { return WNOHANG; }
+/* A worker's end. _exit, not exit: the atexit handlers and stdio buffers it
+   inherited are the supervisor's too. But its OWN buffered output -- its log
+   lines -- would be thrown away with them whenever stdout is a file or a
+   pipe, so that is flushed first. */
+void vt_srv_worker_exit(int32_t code) { fflush(NULL); _exit(code); }
 
 int64_t vt_srv_cores(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);

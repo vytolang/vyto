@@ -42,7 +42,8 @@ args is_release byte_comp cthunk`.
 | Clocks, sleep, stopwatch | `vyto/util/time` | `monoMs` (from boot), `unixSec`, `sleepMs`, `Timer` |
 | Calendar dates | `vyto/util/date` | |
 | CLI flags and subcommands | `vyto/cli` | `new Cli(name, about)`, `.flag/.option/.intOption/.positional`, `parse(args())`. `vyto/cli/ask` prompts |
-| One poll loop (fds + timers) | `vyto/os/reactor` | |
+| One poll loop (fds + timers) | `vyto/os/reactor` | `onSignal` routes a signal into the loop |
+| Notice SIGTERM/SIGINT in a polling loop | `vyto/os/signal` | `signal_watch`, `signal_take`, `SIGTERM`, `SIGINT`; a `vyto/net/server` drains on them by itself |
 | CPU parallelism | `vyto/os/worker` | pre-forked worker pool. There are no threads in the language |
 | Terminal: raw keys, ANSI | `vyto/terminal`, `/ansi`, `/prompt` | restore the terminal from panic and Ctrl+C too |
 
