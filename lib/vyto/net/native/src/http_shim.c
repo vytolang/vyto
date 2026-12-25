@@ -10,6 +10,15 @@
 #include "net_ca.h"
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netdb.h>
+#endif
 
 typedef struct {
     char *body; size_t blen, bcap;
@@ -19,6 +28,7 @@ typedef struct {
     int64_t body_len;       /* request body length, to tell a part sent from all */
     int err;                /* CURLcode of the transfer; 0 = it completed */
     int sent;               /* SENT_NONE / SENT_SOME / SENT_ALL, below */
+    int blocked;            /* Request.publicOnly refused the address it was to connect to */
 } HttpResp;
 
 /* How much of the request reached the socket before the transfer ended. A
@@ -158,8 +168,102 @@ void http_ca_file_set(const char *path) { vnet_ca_file_set(path); }
 /* Configure a fresh easy handle to write into `r`. Stashes the header slist in
    r->hl so it outlives the transfer (needed for the multi path) and is freed by
    http_free. */
-/* Flags for http_perform_x / http_multi_add_x (Request.atMostOnce). */
+/* Flags for http_perform_x / http_multi_add_x (Request.atMostOnce,
+   Request.publicOnly). */
 #define HTTP_AT_MOST_ONCE 1
+#define HTTP_PUBLIC_ONLY  2
+
+/* ---- public addresses only ----------------------------------------------
+
+   For a URL someone outside chose (a webhook a customer registered): the
+   request may connect only to an address on the public internet, never to
+   loopback, a private or carrier-grade NAT range, link-local (cloud metadata
+   at 169.254.169.254), multicast, or the documentation and benchmark ranges,
+   in IPv4 or IPv6, an IPv4 address inside IPv6 (mapped, NAT64, 6to4)
+   judged as the IPv4 address it carries.
+
+   The check runs in curl's open-socket callback, on the very address curl
+   is about to connect to, after its own DNS lookup. So a name that resolved
+   to a public address when the URL was checked and to 127.0.0.1 now (DNS
+   rebinding) is still refused: there is no second lookup to race. Proxies
+   from the environment are turned off for such a request, since a proxy
+   would connect for us to wherever it is told. */
+
+static int v4_public(const unsigned char *a) {
+    unsigned b0 = a[0], b1 = a[1], b2 = a[2];
+    if (b0 == 0 || b0 == 10 || b0 == 127) return 0;           /* this net, private, loopback */
+    if (b0 == 100 && (b1 & 0xC0) == 64) return 0;             /* 100.64/10 carrier-grade NAT */
+    if (b0 == 169 && b1 == 254) return 0;                     /* link-local, cloud metadata */
+    if (b0 == 172 && (b1 & 0xF0) == 16) return 0;             /* 172.16/12 */
+    if (b0 == 192 && b1 == 168) return 0;                     /* 192.168/16 */
+    if (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) return 0; /* IETF protocol, TEST-NET-1 */
+    if (b0 == 198 && (b1 & 0xFE) == 18) return 0;             /* 198.18/15 benchmarking */
+    if (b0 == 198 && b1 == 51 && b2 == 100) return 0;         /* TEST-NET-2 */
+    if (b0 == 203 && b1 == 0 && b2 == 113) return 0;          /* TEST-NET-3 */
+    if (b0 >= 224) return 0;                                  /* multicast, reserved, broadcast */
+    return 1;
+}
+
+static int v6_public(const unsigned char *a) {
+    static const unsigned char zero10[10] = {0};
+    if (memcmp(a, zero10, 10) == 0) {
+        if (a[10] == 0xFF && a[11] == 0xFF) return v4_public(a + 12);  /* ::ffff:a.b.c.d mapped */
+        return 0;                                  /* ::, ::1, and the old ::a.b.c.d compatible */
+    }
+    if (a[0] == 0x00 && a[1] == 0x64 && a[2] == 0xFF && a[3] == 0x9B) return v4_public(a + 12); /* 64:ff9b::/96 NAT64 */
+    if (a[0] == 0x20 && a[1] == 0x02) return v4_public(a + 2);          /* 2002::/16 6to4 */
+    if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x00 && a[3] == 0x00) return 0; /* 2001::/32 Teredo */
+    if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x0D && a[3] == 0xB8) return 0; /* 2001:db8::/32 documentation */
+    if (a[0] == 0x01 && a[1] == 0x00 && memcmp(a + 2, zero10, 6) == 0) return 0; /* 100::/64 discard */
+    if ((a[0] & 0xFE) == 0xFC) return 0;           /* fc00::/7 unique local */
+    if (a[0] == 0xFE && (a[1] & 0xC0) == 0x80) return 0; /* fe80::/10 link-local */
+    if (a[0] == 0xFE && (a[1] & 0xC0) == 0xC0) return 0; /* fec0::/10 old site-local */
+    if (a[0] == 0xFF) return 0;                    /* multicast */
+    return 1;
+}
+
+static int sockaddr_public(const struct sockaddr *sa) {
+    if (sa->sa_family == AF_INET)  return v4_public((const unsigned char *)&((const struct sockaddr_in *)sa)->sin_addr);
+    if (sa->sa_family == AF_INET6) return v6_public((const unsigned char *)&((const struct sockaddr_in6 *)sa)->sin6_addr);
+    return 0;                                      /* unix sockets and anything else */
+}
+
+static curl_socket_t open_public_socket(void *ud, curlsocktype purpose, struct curl_sockaddr *a) {
+    (void)purpose;
+    if (!sockaddr_public(&a->addr)) {
+        ((HttpResp *)ud)->blocked = 1;
+        return CURL_SOCKET_BAD;
+    }
+    return socket(a->family, a->socktype, a->protocol);
+}
+
+/* 1 when every address `host` resolves to is public, 0 when one is not, -1
+   when it does not resolve. A literal address is judged as it is. For
+   refusing a URL when it is registered; the request itself is guarded
+   again by HTTP_PUBLIC_ONLY when it connects. */
+int64_t http_host_public(const char *host) {
+    ensure_global_init();                 /* WSAStartup on Windows */
+    if (!host || !*host) return -1;
+    char buf[256];
+    size_t n = strlen(host);
+    /* a bracketed IPv6 literal, as it is written in a URL */
+    if (n >= 2 && host[0] == '[' && host[n - 1] == ']' && n - 2 < sizeof buf) {
+        memcpy(buf, host + 1, n - 2);
+        buf[n - 2] = 0;
+        host = buf;
+    }
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return -1;
+    int out = 1;
+    for (struct addrinfo *p = res; p; p = p->ai_next) {
+        if (!sockaddr_public(p->ai_addr)) { out = 0; break; }
+    }
+    freeaddrinfo(res);
+    return out;
+}
 
 static void configure_easy(CURL *curl, const char *method, const char *url,
                            const char *header_lines, const char *body,
@@ -206,6 +310,15 @@ static void configure_easy(CURL *curl, const char *method, const char *url,
            twice. A request on a new connection that is never cached is not
            "reused", and that retry cannot happen: the drop comes back as an
            error with sent=ALL instead. */
+        curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L);
+        curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 1L);
+    }
+    if (flags & HTTP_PUBLIC_ONLY) {
+        curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, open_public_socket);
+        curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, r);
+        curl_easy_setopt(curl, CURLOPT_PROXY, "");
+        /* a connection made for another request was checked for that
+           request only (or not at all): never reuse one, never leave one */
         curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L);
         curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 1L);
     }
@@ -273,6 +386,9 @@ const char *http_errtext(HttpResp *r) {
     return r->err ? curl_easy_strerror((CURLcode)r->err) : "";
 }
 int64_t http_sent(HttpResp *r) { return r ? (int64_t)r->sent : SENT_NONE; }
+/* 1 when Request.publicOnly refused the address (the transfer then failed
+   with CURLE_COULDNT_CONNECT, nothing sent). */
+int64_t http_blocked(HttpResp *r) { return r ? (int64_t)r->blocked : 0; }
 const char *http_body_data(HttpResp *r) { return (r && r->body) ? r->body : ""; }
 int64_t http_body_len(HttpResp *r) { return r ? (int64_t)r->blen : 0; }
 const char *http_headers(HttpResp *r) { return (r && r->hdr) ? r->hdr : ""; }

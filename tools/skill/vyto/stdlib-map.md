@@ -70,7 +70,7 @@ args is_release byte_comp cthunk`.
 | SQLite (vendored) | `vyto/db/sqlite` | `sqlite(path)`, `sqliteMemory()`, `sqliteBackup` |
 | PostgreSQL / MySQL | `vyto/db/pgsql`, `vyto/db/mysql` | pure-Vyto wire protocols |
 | DDL | `vyto/db/schema` (re-exported by `vyto/db`) | `table("t").ifNotExists()`, `.id()`, `.text()` |
-| HTTP client | `vyto/net/http` | `http_get(url).header(k, v).send()` → `.status() .ok() .text() .json()`. Uses system libcurl on Linux/macOS. **Android: `vyto/mobile/android/net`** |
+| HTTP client | `vyto/net/http` | `http_get(url).header(k, v).send()` → `.status() .ok() .text() .json()`. Uses system libcurl on Linux/macOS. For a URL someone outside chose (a customer's webhook): `.publicOnly()` refuses loopback/private/link-local addresses at connect time (`.blocked()`), `host_is_public(host)` checks one up front. **Android: `vyto/mobile/android/net`** |
 | Send email (SMTP) | `vyto/net/smtp` | `new Smtp("smtp://host:587")`, `.login(u, p)`, `.send(sender, recipients, message)` → `SmtpResult` (`ok`, `reply`, `error`). STARTTLS required by default; the caller composes the RFC 5322 message. Not on Windows (vendored curl has no SMTP) |
 | HTTP server | `vyto/net/server` | `server(port)`, `.get/.post("/x/:id", (req, res) => ...)`, `.run()` |
 | TCP/UDP sockets | `vyto/net/socket` | |

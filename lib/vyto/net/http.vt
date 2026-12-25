@@ -50,6 +50,8 @@ extern "C" {
     fn http_errcode(h: rawptr): i64;
     fn http_errtext(h: rawptr): cstring;
     fn http_sent(h: rawptr): i64;
+    fn http_blocked(h: rawptr): i64;
+    fn http_host_public(host: cstring): i64;
     fn http_body_data(h: rawptr): cstring;
     fn http_body_len(h: rawptr): i64;
     fn http_body_copy(h: rawptr, out: cstring, cap: i64): i64;
@@ -71,6 +73,18 @@ extern "C" {
     fn http_ipresolve_set(mode: i32);
     fn http_ca_file_set(path: cstring);
 }
+
+// What host_is_public says of a host name or address.
+export const HOST_PUBLIC: int = 1;       // every address it resolves to is public
+export const HOST_NOT_PUBLIC: int = 0;   // at least one is not (loopback, private, link-local, ...)
+export const HOST_UNRESOLVED: int = -1;  // it does not resolve
+
+// Whether `host` (a name, an IPv4 address, or an IPv6 address with or
+// without brackets) is on the public internet, by the rules of
+// Request.publicOnly: for refusing a URL when someone registers it, with a
+// clear reason. The request itself must still use publicOnly(), because the
+// name may resolve differently when it is used.
+export fn host_is_public(host: string): int { return http_host_public(host.cstr()) as int; }
 
 // How much of a request was written before its transfer ended (Response.sent).
 export const SENT_NONE: int = 0;   // nothing: no connection, or it failed first
@@ -94,6 +108,9 @@ export class Response {
     // How much of the request was written: SENT_NONE, SENT_SOME or SENT_ALL.
     // A completed transfer is SENT_ALL.
     fn sent(): int { return http_sent(this.h) as int; }
+    // True when publicOnly() refused the address the request was to connect
+    // to: errorCode() is then 7 (could not connect) and nothing was sent.
+    fn blocked(): bool { return http_blocked(this.h) != (0 as i64); }
 
     // Body as text (NUL bytes truncate — use bytes() for binary).
     fn text(): string { return str(http_body_data(this.h)); }
@@ -149,6 +166,7 @@ export class Request {
     timeout: int;
     queried: bool;     // has the URL already gained a '?'
     once: bool;        // atMostOnce: a new connection, never reused
+    public_only: bool; // publicOnly: connect to public addresses only
 
     fn init(method: string, url: string) {
         this.method = method;
@@ -159,6 +177,7 @@ export class Request {
         this.timeout = 0;
         this.queried = url.index_of("?") >= 0;
         this.once = false;
+        this.public_only = false;
     }
 
     fn header(k: string, v: string): Request {
@@ -196,9 +215,22 @@ export class Request {
     // handshake) per request.
     fn atMostOnce(): Request { this.once = true; return this; }
 
+    // Connect only to an address on the public internet: never loopback,
+    // private, carrier-grade NAT, link-local (cloud metadata), multicast or
+    // documentation ranges, IPv4 or IPv6. For a URL someone outside chose,
+    // such as a customer's webhook, so it cannot reach this machine's own
+    // services. Checked on the address curl connects to, after its DNS
+    // lookup, so a name that changes its answer (DNS rebinding) is caught
+    // too. A refused request fails with errorCode() 7, sent() SENT_NONE and
+    // blocked() true. Proxies from the environment are not used, and the
+    // connection is new and not kept. See also host_is_public.
+    fn publicOnly(): Request { this.public_only = true; return this; }
+
     fn flags(): i64 {
-        if (this.once) { return 1 as i64; }
-        return 0 as i64;
+        let f = 0;
+        if (this.once) { f = f + 1; }
+        if (this.public_only) { f = f + 2; }
+        return f as i64;
     }
 
     fn send(): Response {
