@@ -501,6 +501,8 @@ the only system DLLs it adds are `ws2_32` and `bcrypt`. TLS 1.2 and 1.3 are
 done by mbedTLS, independent of the OS's Schannel. The first Windows build
 compiles about 270 files (around 25 s on 8 cores, `VYTO_JOBS` to change the
 parallelism); after that they come from the object cache.
+`vyto/net/smtp` builds but answers `unsupported` there: the vendored curl is
+configured without SMTP.
 
 Certificates are trusted from the Windows ROOT store **plus** `cacert.pem`, the
 Mozilla bundle vytoc copies beside the exe. Ship that file with the app:

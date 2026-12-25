@@ -1,0 +1,122 @@
+// vyto/net/smtp: send one email message over SMTP.
+//
+//     let s = new Smtp("smtp://mail.example.com:587");
+//     s.login("app@example.com", password);
+//     s.tls = TLS_REQUIRED;                       // STARTTLS or nothing is sent
+//     let r = s.send("app@example.com", ["ann@example.com"], message);
+//     if (!r.ok) { print(`not sent: {r.error} ({r.reply})`); }
+//
+// `message` is the whole RFC 5322 message: headers, a blank line, then the
+// body, with CRLF line ends. Composing it (Date, Message-ID, encodings,
+// multipart) is the caller's job; vyto/util/mime has the pieces. The
+// envelope (`sender`, `recipients`) is what the server delivers to, and
+// need not match the To and Cc headers: a Bcc is a recipient with no header.
+//
+// libcurl speaks the protocol: EHLO, STARTTLS, AUTH, the envelope, DATA and
+// its dot-stuffing. An `smtps://` URL is TLS from the first byte (port 465);
+// `smtp://` with `tls` asks for STARTTLS (port 587). Certificates are checked
+// against the trust store vyto/net uses everywhere (http_set_ca_file).
+//
+// Sending blocks for several network round trips. In a server, send from a
+// queue job, never from a request handler.
+//
+// Windows: the vendored curl is built without SMTP, so send() answers
+// `unsupported` there (and says so in `error`). Linux and macOS use the
+// system libcurl, which has it.
+
+#link "curl" if "linux"
+#link "curl" if "macos"
+#link "ws2_32" if "windows"
+#link "bcrypt" if "windows"
+
+extern "C" {
+    fn smtp_send(url: cstring, user: cstring, password: cstring, tls: i64,
+                 sender: cstring, recipients: cstring,
+                 data: cstring, data_len: i64, timeout_ms: i64): rawptr;
+    fn smtp_result_err(h: rawptr): i64;
+    fn smtp_result_code(h: rawptr): i64;
+    fn smtp_result_text(h: rawptr): cstring;
+    fn smtp_unsupported(err: i64): i64;
+    fn smtp_result_free(h: rawptr);
+}
+
+export const TLS_NONE: int = 0;       // plain text: a server on the same machine only
+export const TLS_IF_OFFERED: int = 1; // STARTTLS when the server offers it, plain otherwise
+export const TLS_REQUIRED: int = 2;   // STARTTLS, or the message is not sent (the default)
+
+export class SmtpResult {
+    ok: bool;            // the server accepted the message for delivery
+    reply: int;          // the server's last reply code (250, 550, ...); 0 if it never answered
+    error: string;       // why not, when !ok; "" when ok
+    unsupported: bool;   // this build's libcurl has no SMTP (the Windows build)
+    fn init(ok: bool, reply: int, error: string, unsupported: bool) {
+        this.ok = ok;
+        this.reply = reply;
+        this.error = error;
+        this.unsupported = unsupported;
+    }
+}
+
+export class Smtp {
+    url: string;         // smtp://host:port or smtps://host:port
+    user: string;        // "" = no AUTH
+    password: string;
+    tls: int;            // TLS_REQUIRED by default; ignored for smtps://
+    timeout_ms: int;     // the whole conversation; 0 = 10 s to connect, 60 s in all
+
+    fn init(url: string) {
+        this.url = url;
+        this.user = "";
+        this.password = "";
+        this.tls = TLS_REQUIRED;
+        this.timeout_ms = 0;
+    }
+
+    fn login(user: string, password: string) {
+        this.user = user;
+        this.password = password;
+    }
+
+    // Sends `message` to every address in `recipients`. A refusal of any
+    // recipient fails the whole send (libcurl's rule), so nothing is half
+    // delivered without the caller knowing.
+    fn send(sender: string, recipients: string[], message: string): SmtpResult {
+        let why = address_problem(sender);
+        if (why != "") { return new SmtpResult(false, 0, "sender " + why, false); }
+        if (recipients.len == 0) { return new SmtpResult(false, 0, "no recipients", false); }
+        let lines = "";
+        for (let r in recipients) {
+            let rw = address_problem(r);
+            if (rw != "") { return new SmtpResult(false, 0, "recipient " + rw, false); }
+            lines = lines + "<" + r + ">\n";
+        }
+        if (!this.url.starts_with("smtp://") && !this.url.starts_with("smtps://")) {
+            return new SmtpResult(false, 0, "the URL must start with smtp:// or smtps://", false);
+        }
+        let h = smtp_send(this.url.cstr(), this.user.cstr(), this.password.cstr(), this.tls,
+                          ("<" + sender + ">").cstr(), lines.cstr(),
+                          message.cstr(), message.len, this.timeout_ms);
+        let err = smtp_result_err(h);
+        let code = smtp_result_code(h) as int;
+        let text = str(smtp_result_text(h));
+        smtp_result_free(h);
+        if (err == 0) { return new SmtpResult(true, code, "", false); }
+        if (smtp_unsupported(err) != 0) {
+            return new SmtpResult(false, 0, "SMTP is not supported by this build's libcurl", true);
+        }
+        return new SmtpResult(false, code, text, false);
+    }
+}
+
+// "" when `a` can go in an envelope: one address, no angle brackets, no
+// line breaks (which would let a caller's input add SMTP commands).
+fn address_problem(a: string): string {
+    if (a == "") { return "is empty"; }
+    if (a.len > 254) { return "is too long"; }
+    if (!a.contains("@")) { return "has no @"; }
+    for (let i in 0..a.len) {
+        let c = a[i];
+        if (c < 33 || c == 127 || c == 60 || c == 62) { return "has a space, a control character or an angle bracket"; }
+    }
+    return "";
+}
