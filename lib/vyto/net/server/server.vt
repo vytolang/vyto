@@ -207,6 +207,7 @@ export const ABORT_TOO_LARGE: int = 3;         // more body arrived than declare
 export const ABORT_REJECTED: int = 4;          // this sink returned false
 export const ABORT_SHUTDOWN: int = 5;          // drain budget expired
 export const ABORT_WRITE_FAILED: int = 6;      // the socket died mid-stream
+export const ABORT_SOURCE_FAILED: int = 7;     // the source returned SRC_FAIL
 
 export fn abort_reason_name(r: int): string {
     if (r == ABORT_CONNECTION_LOST) { return "connection-lost"; }
@@ -215,6 +216,7 @@ export fn abort_reason_name(r: int): string {
     if (r == ABORT_REJECTED)        { return "rejected"; }
     if (r == ABORT_SHUTDOWN)        { return "shutdown"; }
     if (r == ABORT_WRITE_FAILED)    { return "write-failed"; }
+    if (r == ABORT_SOURCE_FAILED)   { return "source-failed"; }
     return "unknown";
 }
 
@@ -240,6 +242,13 @@ export fn abort_reason_name(r: int): string {
 export const SRC_MORE: int = 0;   // wrote something; ask again this wakeup
 export const SRC_IDLE: int = 1;   // nothing available; stop asking until later
 export const SRC_END: int = 2;    // body complete; core writes the terminator
+// The body cannot be finished (a database read failed halfway through an
+// export). The status line went out with the first byte, so the only honest
+// signal left is the framing: core closes the connection WITHOUT the chunked
+// terminator, and the peer sees a cut body -- a browser marks the download
+// failed -- rather than a complete-looking one. What the pull appended first
+// is still sent. on_abort follows, once, with ABORT_SOURCE_FAILED.
+export const SRC_FAIL: int = 3;
 
 export class BodySource {
     // Append the next piece of the body into `out`, and say what happens next.
@@ -1012,6 +1021,12 @@ class Conn {
                 this.out.append("0\r\n\r\n");
                 this.src_done = true;
                 continue;
+            }
+            if (verdict == SRC_FAIL) {
+                // what the pull wrote, if the socket takes it now; then dead
+                let _ = this.drain_out();
+                this.abort_source(ABORT_SOURCE_FAILED);
+                return -1;
             }
 
             let d = this.drain_out();
@@ -2274,7 +2289,9 @@ export class Server {
     }
 
     // Blocking path (serveOnce / serve_conn); the reactor writes into the Conn.
-    fn send_response(c: Socket, res: ServerResponse, keep: bool, minor: int) {
+    // False when the connection cannot carry another response: a streamed
+    // body failed (SRC_FAIL) and was left without its terminator.
+    fn send_response(c: Socket, res: ServerResponse, keep: bool, minor: int): bool {
         // Size the buffer for whichever body source is in play, so a pointer
         // body does not force a grow on every response.
         let hint = res.body_str.len;
@@ -2320,6 +2337,7 @@ export class Server {
             if (res.body_allowed && this.keep_body_for(res)) {
                 let buf = new StringBuilder(1024);
                 let guard = 0;
+                let failed = false;
                 while (guard < SRC_BLOCKING_MAX_PULLS) {
                     guard += 1;
                     buf.clear();
@@ -2333,13 +2351,19 @@ export class Server {
                         piece.append("\r\n");
                         c.sendText(piece.toString());
                     }
+                    if (verdict == SRC_FAIL) { failed = true; break; }
                     if (verdict == SRC_END || verdict == SRC_IDLE) { break; }
+                }
+                if (failed) {
+                    src.on_abort(ABORT_SOURCE_FAILED);
+                    return false;
                 }
                 c.sendText("0\r\n\r\n");
             } else {
                 src.on_abort(ABORT_REJECTED);
             }
         }
+        return true;
     }
 
     // A request that never parsed. There is no ServerRequest to hand a custom
@@ -2350,7 +2374,7 @@ export class Server {
         r.status = code;
         if (this.error_page != null) { this.error_page(code, r); }
         else { r.text(code, status_text(code)); }
-        this.send_response(c, r, false, 1);
+        let _ = this.send_response(c, r, false, 1);
     }
 
     // The blocking path's lingering close (LINGER_MS): only when input is
@@ -2463,9 +2487,9 @@ export class Server {
             this.dispatch(req, res);
 
             let keep = req.keep_alive && (served + 1 < L.max_keepalive_reqs);
-            this.send_response(c, res, keep, req.version_minor);
+            let whole = this.send_response(c, res, keep, req.version_minor);
             served += 1;
-            if (!keep) { return; }
+            if (!keep || !whole) { return; }
 
             // Slide any pipelined bytes to the front and keep the buffer.
             let consumed = end_out + blen;

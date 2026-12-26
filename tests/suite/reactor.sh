@@ -29,6 +29,25 @@ else
     fail=1
 fi
 
+# --- a streamed body whose source fails halfway (SRC_FAIL), both paths ---
+#
+# The connection must close without the chunked terminator, so a cut body is
+# not mistaken for a whole one. Timeout-wrapped: with the reactor's arm
+# removed, the failing source is asked again forever.
+got=$(timeout 60 ./vytoc run tests/fixtures/server_stream_fail.vt 2>&1)
+rc=$?
+if [ "$rc" -eq 124 ]; then
+    echo "FAIL server_stream_fail (TIMED OUT -- SRC_FAIL treated as more?)"
+    fail=1
+elif [ "$got" = "$(cat tests/fixtures/server_stream_fail.expected)" ]; then
+    echo "PASS server_stream_fail"
+else
+    echo "FAIL server_stream_fail"
+    echo "--- expected ---"; cat tests/fixtures/server_stream_fail.expected
+    echo "--- got ---"; printf '%s\n' "$got"
+    fail=1
+fi
+
 # --- vyto/os/reactor: EINTR — a signal while blocked in epoll_wait ---
 #
 # Needs a REAL external signal: raise(3) from a timer runs after wait() has

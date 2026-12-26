@@ -1,0 +1,81 @@
+// A streamed response whose source fails halfway (SRC_FAIL), on both paths.
+//
+// The status line left with the first byte, so a failure cannot change it.
+// What is left is the framing: the connection must close WITHOUT the chunked
+// terminator, so the peer sees a cut body instead of a complete-looking one
+// (an export that lost its database halfway must not download as a whole
+// file). What the failing pull wrote still goes out, and on_abort fires
+// exactly once, with ABORT_SOURCE_FAILED.
+//
+// Both the reactor (Conn.pump_source) and the blocking path (send_response,
+// what serveOnce uses) write streams, through different code, so each is
+// checked. The blocking path must also stop serving the connection: a
+// keep-alive request after the cut body would be read as part of it.
+
+import { server, Server, Limits, BodySource,
+         SRC_MORE, SRC_END, SRC_FAIL, ABORT_SOURCE_FAILED } from "vyto/net/server";
+import { socket_connect } from "vyto/net/socket";
+import { StringBuilder } from "vyto/util/text";
+import { LOG_OFF } from "vyto/util/log";
+
+// Two good pieces, then a third that fails after writing part of itself.
+class Breaks extends BodySource {
+    pulls: int; aborts: int; reason: int;
+    srv: weak Server;
+    fn init() { this.pulls = 0; this.aborts = 0; this.reason = 0; this.srv = null; }
+    override fn pull(out: StringBuilder): int {
+        this.pulls += 1;
+        if (this.pulls <= 2) { out.append("row").appendInt(this.pulls).append("\n"); return SRC_MORE; }
+        out.append("half");
+        return SRC_FAIL;
+    }
+    override fn on_abort(reason: int) {
+        this.aborts += 1;
+        this.reason = reason;
+        let sv = this.srv;
+        if (sv != null) { sv.stop(); }
+    }
+}
+
+fn report(name: string, r: string, b: Breaks) {
+    print(name + " chunked=" + str(r.contains("Transfer-Encoding: chunked")));
+    print(name + " rows_sent=" + str(r.contains("row1") && r.contains("row2")));
+    print(name + " failing_pull_sent=" + str(r.contains("half")));
+    print(name + " no_terminator=" + str(!r.contains("0\r\n\r\n")));
+    print(name + " one_abort=" + str(b.aborts == 1));
+    print(name + " reason_source_failed=" + str(b.reason == ABORT_SOURCE_FAILED));
+}
+
+fn main() {
+    // ---- the reactor
+    let src = new Breaks();
+    let s = server(0);
+    s.withDrainMs(200);
+    s.log.level(LOG_OFF);
+    s.withHandler((req, res) => { res.sendStream(200, src); });
+    src.srv = s;
+    let port = s.bind();
+    let c = socket_connect("127.0.0.1", port);
+    c.setTimeoutMs(5000);
+    c.sendText("GET /export HTTP/1.1\r\nHost: x\r\n\r\n");
+    s.runBound();
+    let r = c.recvText(65536);
+    c.close();
+    report("reactor", r, src);
+
+    // ---- the blocking path, with a second request pipelined behind the
+    // first: it must not be answered on the cut connection
+    let src2 = new Breaks();
+    let s2 = server(0);
+    s2.log.level(LOG_OFF);
+    s2.withHandler((req, res) => { res.sendStream(200, src2); });
+    let port2 = s2.bind();
+    let c2 = socket_connect("127.0.0.1", port2);
+    c2.setTimeoutMs(5000);
+    c2.sendText("GET /export HTTP/1.1\r\nHost: x\r\n\r\nGET /again HTTP/1.1\r\nHost: x\r\n\r\n");
+    let _ = s2.serveOnce();
+    let r2 = c2.recvText(65536);
+    c2.close();
+    report("blocking", r2, src2);
+    print("blocking second_unanswered=" + str(r2.index_of("HTTP/1.1 200") == r2.last_index_of("HTTP/1.1 200")));
+}
