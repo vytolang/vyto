@@ -966,6 +966,37 @@ fn replayTruncated() {
     check("with the transport's reason", r.err, "the server closed the connection");
 }
 
+// BEGIN, then the server goes away; the Tx is dropped without a rollback
+// reaching it.
+fn beginThenHangUp(db: Db): string {
+    let tx = db.begin();
+    let r = db.all(select("users"));
+    return `{tx.ok()} {r.ok()} {dberr_name(r.code)}`;
+}
+
+fn replayHangUpInTransaction() {
+    print("---- the server hangs up inside a transaction ----");
+
+    // The last status the server sent was "in a transaction". Once the
+    // connection is gone that is stale: the server rolled back when it went.
+    // A later begin() must give a failed Tx a caller can check, not panic
+    // with "a transaction is already open on this connection".
+    let w = byteWriter(256);
+    handshake(w);
+    msg(w, 67, buf().cstr("BEGIN").take());
+    msg(w, 90, buf().u8(TX_INTX).take());
+
+    let db = new Db(pgsqlOver(memIo(w.take()), "postgres://ada@h/app"));
+    let cn = db.conn() as PgConn;
+    check("BEGIN, then the query fails as closed", beginThenHangUp(db), "true false closed");
+    checkBool("the connection is gone", !db.isOpen());
+    checkBool("so it is not in a transaction", !cn.inTx());
+    let again = db.begin();
+    checkBool("a new begin() fails instead of panicking", !again.ok());
+    checkBool("with a reason", again.error() != "");
+    checkBool("and cannot commit", !again.commit());
+}
+
 fn replayScramHandshake() {
     print("---- a full SCRAM-SHA-256 handshake, replayed ----");
 
@@ -1422,6 +1453,7 @@ fn main() {
     replayExecRawAndTx();
     replayFragmented();
     replayTruncated();
+    replayHangUpInTransaction();
     replayScramHandshake();
     replayNoticeAndResync();
     replayErrorThenRecover();
