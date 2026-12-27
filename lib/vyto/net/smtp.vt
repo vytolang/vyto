@@ -1,10 +1,17 @@
-// vyto/net/smtp: send one email message over SMTP.
+// vyto/net/smtp: send email messages over SMTP.
 //
 //     let s = new Smtp("smtp://mail.example.com:587");
 //     s.login("app@example.com", password);
 //     s.tls = TLS_REQUIRED;                       // STARTTLS or nothing is sent
 //     let r = s.send("app@example.com", ["ann@example.com"], message);
 //     if (!r.ok) { print(`not sent: {r.error} ({r.reply})`); }
+//
+// One Smtp keeps its connection open between sends, so a mailer working
+// through a queue says EHLO, STARTTLS and AUTH once, not once a message.
+// A connection idle longer than `idle_s` is not reused; `close()` (or the
+// Smtp going away) says QUIT. A server that dropped an idle connection
+// costs nothing: the message goes on a fresh one, but only when the server
+// had not yet taken any of it, so nothing is delivered twice.
 //
 // `message` is the whole RFC 5322 message: headers, a blank line, then the
 // body, with CRLF line ends. Composing it (Date, Message-ID, encodings,
@@ -30,9 +37,13 @@
 #link "bcrypt" if "windows"
 
 extern "C" {
-    fn smtp_send(url: cstring, user: cstring, password: cstring, tls: i64,
-                 sender: cstring, recipients: cstring,
-                 data: cstring, data_len: i64, timeout_ms: i64): rawptr;
+    fn smtp_conn_new(): rawptr;
+    fn smtp_conn_free(c: rawptr);
+    fn smtp_conn_send(c: rawptr, url: cstring, user: cstring, password: cstring, tls: i64,
+                      sender: cstring, recipients: cstring,
+                      data: cstring, data_len: i64, timeout_ms: i64, idle_s: i64): rawptr;
+    fn smtp_result_reused(h: rawptr): i64;
+    fn smtp_result_retried(h: rawptr): i64;
     fn smtp_result_err(h: rawptr): i64;
     fn smtp_result_code(h: rawptr): i64;
     fn smtp_result_text(h: rawptr): cstring;
@@ -49,11 +60,15 @@ export class SmtpResult {
     reply: int;          // the server's last reply code (250, 550, ...); 0 if it never answered
     error: string;       // why not, when !ok; "" when ok
     unsupported: bool;   // this build's libcurl has no SMTP (the Windows build)
+    reused: bool;        // sent on the connection an earlier send opened
+    retried: bool;       // that connection was dead: sent on a fresh one
     fn init(ok: bool, reply: int, error: string, unsupported: bool) {
         this.ok = ok;
         this.reply = reply;
         this.error = error;
         this.unsupported = unsupported;
+        this.reused = false;
+        this.retried = false;
     }
 }
 
@@ -62,7 +77,9 @@ export class Smtp {
     user: string;        // "" = no AUTH
     password: string;
     tls: int;            // TLS_REQUIRED by default; ignored for smtps://
-    timeout_ms: int;     // the whole conversation; 0 = 10 s to connect, 60 s in all
+    timeout_ms: int;     // one send; 0 = 10 s to connect, 60 s in all
+    idle_s: int;         // an unused connection is reused for this long (60)
+    h: rawptr;           // the curl handle that holds the connection; null until a send
 
     fn init(url: string) {
         this.url = url;
@@ -70,6 +87,15 @@ export class Smtp {
         this.password = "";
         this.tls = TLS_REQUIRED;
         this.timeout_ms = 0;
+        this.idle_s = 60;
+        this.h = null;
+    }
+
+    deinit { this.close(); }
+
+    // Ends the connection (QUIT) if one is open. The next send opens one again.
+    fn close() {
+        if (this.h != null) { smtp_conn_free(this.h); this.h = null; }
     }
 
     fn login(user: string, password: string) {
@@ -93,18 +119,28 @@ export class Smtp {
         if (!this.url.starts_with("smtp://") && !this.url.starts_with("smtps://")) {
             return new SmtpResult(false, 0, "the URL must start with smtp:// or smtps://", false);
         }
-        let h = smtp_send(this.url.cstr(), this.user.cstr(), this.password.cstr(), this.tls,
-                          ("<" + sender + ">").cstr(), lines.cstr(),
-                          message.cstr(), message.len, this.timeout_ms);
+        if (this.h == null) { this.h = smtp_conn_new(); }
+        if (this.h == null) { return new SmtpResult(false, 0, "out of memory", false); }
+        let h = smtp_conn_send(this.h, this.url.cstr(), this.user.cstr(), this.password.cstr(), this.tls,
+                               ("<" + sender + ">").cstr(), lines.cstr(),
+                               message.cstr(), message.len, this.timeout_ms, this.idle_s);
         let err = smtp_result_err(h);
         let code = smtp_result_code(h) as int;
         let text = str(smtp_result_text(h));
+        let reused = smtp_result_reused(h) != 0;
+        let retried = smtp_result_retried(h) != 0;
         smtp_result_free(h);
-        if (err == 0) { return new SmtpResult(true, code, "", false); }
-        if (smtp_unsupported(err) != 0) {
-            return new SmtpResult(false, 0, "SMTP is not supported by this build's libcurl", true);
+        let r = new SmtpResult(err == 0, code, "", false);
+        if (err != 0 && smtp_unsupported(err) != 0) {
+            r = new SmtpResult(false, 0, "SMTP is not supported by this build's libcurl", true);
+        } else if (err != 0) {
+            r.error = text;
+            // a connection that failed is not kept: the next send starts clean
+            this.close();
         }
-        return new SmtpResult(false, code, text, false);
+        r.reused = reused;
+        r.retried = retried;
+        return r;
     }
 }
 

@@ -2,7 +2,9 @@
 # vyto/net/smtp: a message reaches a tiny SMTP server whole (envelope, AUTH,
 # dot-stuffing undone), a refused recipient fails the send, a required
 # STARTTLS that is not offered sends nothing (no password, no message), and
-# STARTTLS with a trusted certificate works.
+# STARTTLS with a trusted certificate works. One Smtp keeps its connection
+# for the next message; a connection the server dropped is replaced, and a
+# message is sent again only if the server cannot have taken it.
 #
 # A case of tests/run_tests.sh; runs alone too: sh tests/suite/smtp.sh
 . "$(dirname "$0")/_prelude.sh"
@@ -14,6 +16,11 @@ fi
 bin="$CASE_TMP/smtp_send"
 if ! ./vytoc build tests/fixtures/smtp_send.vt -o "$bin" > "$CASE_TMP/build.log" 2>&1; then
     cat "$CASE_TMP/build.log"; echo "FAIL smtp (build)"
+    exit 1
+fi
+many="$CASE_TMP/smtp_many"
+if ! ./vytoc build tests/fixtures/smtp_many.vt -o "$many" > "$CASE_TMP/build.log" 2>&1; then
+    cat "$CASE_TMP/build.log"; echo "FAIL smtp (build smtp_many)"
     exit 1
 fi
 pids=""
@@ -80,7 +87,37 @@ ck smtp_refusals_never_connected "$r" "a conversation 4 was logged"
 out=$("$bin" "smtp://127.0.0.1:1" offered - - -)
 ck smtp_no_server "$(yes 'printf "%s" "$out" | grep -qx "ok=false" && printf "%s" "$out" | grep -qx "reply=0"')" "$out"
 
-# 7. STARTTLS with a certificate the client trusts
+# 7. one Smtp, three messages: one connection, EHLO and AUTH once, QUIT at the end
+start many
+out=$("$many" "smtp://127.0.0.1:$port_many" 3)
+waitrec many 1
+ck smtp_kept_all_sent "$(yes '[ "$out" = "$(printf "1 true false false 250\n2 true true false 250\n3 true true false 250")" ]')" "$out"
+ck smtp_kept_one_connection "$(yes '[ ! -e "$CASE_TMP/many/2.json" ] && [ "$(rec many 1 "len(r[\"messages\"])")" = 3 ]')" "$(ls "$CASE_TMP/many")"
+ck smtp_kept_hello_once "$(yes '[ "$(rec many 1 "(r[\"commands\"].count(\"EHLO\"), r[\"commands\"].count(\"AUTH\"), r[\"commands\"][-1])")" = "(1, 1, '"'"'QUIT'"'"')" ]')" "$(rec many 1 'r["commands"]')"
+ck smtp_kept_each_whole "$(yes '[ "$(rec many 1 "\" \".join(m[\"data\"].split(\"Subject: \")[1].split(\"\\r\")[0].replace(\" \", \"\") for m in r[\"messages\"])")" = "Message1 Message2 Message3" ]')" "$(rec many 1 'r["messages"]')"
+
+# 8. the server hangs up after each message (its idle timeout): each send opens a new one
+start hangup --close-after 1
+out=$("$many" "smtp://127.0.0.1:$port_hangup" 3 200)
+waitrec hangup 3
+ck smtp_hangup_all_sent "$(yes '[ "$out" = "$(printf "1 true false false 250\n2 true false false 250\n3 true false false 250")" ]')" "$out"
+ck smtp_hangup_new_connections "$(yes '[ -s "$CASE_TMP/hangup/3.json" ] && [ ! -e "$CASE_TMP/hangup/4.json" ]')" "$(ls "$CASE_TMP/hangup")"
+
+# 9. a kept connection found dead at MAIL: sent again on a fresh one, delivered once
+start deadmail --drop-at-mail 2
+out=$("$many" "smtp://127.0.0.1:$port_deadmail" 3)
+waitrec deadmail 2
+ck smtp_dead_conn_retried "$(yes '[ "$out" = "$(printf "1 true false false 250\n2 true false true 250\n3 true true false 250")" ]')" "$out"
+ck smtp_dead_conn_once_each "$(yes '[ "$(rec deadmail 1 "len(r[\"messages\"])")$(rec deadmail 2 "len(r[\"messages\"])")" = 12 ] && [ "$(rec deadmail 1 "r.get(\"dropped\")")" = mail ]')" "$(rec deadmail 1 'r'); $(rec deadmail 2 'r')"
+
+# 10. the line cut after the message was read, before its 250: failed, never sent twice
+start deaddata --drop-after-data 2
+out=$("$many" "smtp://127.0.0.1:$port_deaddata" 3)
+waitrec deaddata 2
+ck smtp_cut_after_data_not_resent "$(yes 'printf "%s\n" "$out" | grep -q "^2 false true false" && printf "%s\n" "$out" | grep -qx "3 true false false 250"')" "$out"
+ck smtp_cut_after_data_once "$(yes '[ "$(rec deaddata 1 "[m[\"data\"].count(\"Message 2\") for m in r[\"messages\"]]")" = "[0, 1]" ] && [ "$(rec deaddata 2 "[m[\"data\"].count(\"Message 2\") for m in r[\"messages\"]]")" = "[0]" ]')" "$(rec deaddata 1 'r'); $(rec deaddata 2 'r')"
+
+# 11. STARTTLS with a certificate the client trusts
 if command -v openssl >/dev/null 2>&1; then
     openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=127.0.0.1" \
         -addext "subjectAltName=IP:127.0.0.1" \
