@@ -30,6 +30,16 @@
 //     second copy of the rules here, so a message containing a quote, a
 //     newline or a control byte is escaped exactly as the JSON encoder would.
 //
+// Each record goes out in ONE write(2), newline included (native/src/
+// log_shim.c), to stdout or to a toFile() file opened for appending. Several
+// processes sharing a log -- a pre-fork server's workers, every process of a
+// systemd unit -- therefore never tear each other's lines, which buffered
+// stdio did at every 4 KB block boundary. A record is also on its way when
+// log() returns, not held until a buffer fills. The cost is one syscall per
+// record. batched() trades that for one per batch of whole records, written by
+// flush(); a server flushes once per turn of its event loop (vyto/net/server
+// onIdle), which is what vytoweb's access log does.
+//
 // Caveat: timestamps are RFC 3339 with milliseconds, formatted here rather
 // than by vyto/util/date, whose date_iso has neither a `Z` nor a sub-second
 // field. The clock is the wall clock, so a log line's time can move backwards
@@ -40,7 +50,13 @@ import { fmt, FmtArg } from "vyto/util/fmt";
 import { unixMs } from "vyto/util/time";
 import { DateTime, date_from_unix } from "vyto/util/date";
 import { json_quote } from "vyto/util/json";
-import { BufWriter, bufWriter } from "vyto/io/file";
+import { BufWriter } from "vyto/io/file";
+extern "C" {
+    fn vlog_write(fd: i32, p: cstring, n: i64): i64;
+    fn vlog_open(path: cstring): i32;
+    fn vlog_close(fd: i32);
+}
+
 import { CHAR_BACKSLASH, CHAR_CR, CHAR_DQUOTE, CHAR_EQ, CHAR_LF,
          CHAR_SPACE, CHAR_TAB } from "vyto/util/ascii";
 
@@ -144,7 +160,10 @@ export class Logger {
     name: string;
     minLevel: int;
     format: int;
-    out: BufWriter;
+    out: BufWriter;     // toWriter(): the caller's buffered writer
+    fd: int;            // toFile(): the log file, opened for appending; -1 for stdout
+    bat: StringBuilder; // batched(): whole records not yet written
+    bat_max: int;       // 0: every record written at once
     // Fields for the next record, and permanent ones, both as parallel
     // key/value arrays — a record has a handful of fields, and two small arrays
     // beat a hash table for that (the same reasoning as JsonValue's objects).
@@ -163,6 +182,9 @@ export class Logger {
         this.minLevel = LOG_INFO;
         this.format = LOG_TEXT;
         this.out = null;
+        this.fd = -1;
+        this.bat = null;
+        this.bat_max = 0;
         this.fkeys = [];
         this.fvals = [];
         this.ckeys = [];
@@ -195,27 +217,64 @@ export class Logger {
     // Pin the clock, so output is reproducible. Only tests should want this.
     fn fixedTime(ms: i64): Logger { this.fixedMs = ms; return this; }
 
-    // Write to a file instead of stdout, through a BufWriter so a busy logger
-    // does not make a syscall per line. A path that cannot be opened leaves
-    // the logger on stdout rather than losing the records — check hasFile()
-    // when that distinction matters.
+    // Write to a file instead of stdout, APPENDING to it (a log is something
+    // several processes and several runs add to), one write per record. A path
+    // that cannot be opened leaves the logger on stdout rather than losing the
+    // records — check hasFile() when that distinction matters.
     fn toFile(path: string): Logger {
-        this.out = bufWriter(path, 16384);
+        this.close();
+        let fd = vlog_open(path.cstr()) as int;
+        if (fd >= 0) { this.fd = fd; }
         return this;
     }
-    fn toWriter(w: BufWriter): Logger { this.out = w; return this; }
-    fn hasFile(): bool { return this.out != null; }
+    // Write through a caller's BufWriter: fewer syscalls, for ONE process.
+    // Its flushes fall on record boundaries, but a BufWriter several processes
+    // share can still interleave whole buffers with each other.
+    fn toWriter(w: BufWriter): Logger { this.close(); this.out = w; return this; }
+    fn hasFile(): bool { return this.out != null || this.fd >= 0; }
 
-    // Flush a file sink. A BufWriter also flushes on close and on teardown,
-    // but a long-running process wants its log on disk before it crashes.
+    // Keep whole records and write them together, at most `bytes` at a time,
+    // capped at 4096: a write of up to 4096 bytes is atomic on a pipe too, so a
+    // batch never tears into another process's. They go out on flush(), when
+    // the next record would not fit, and on close(). Something must call
+    // flush(): a record waits for it, and records still waiting when a process
+    // ends abruptly are lost. 0 turns batching off.
+    fn batched(bytes: int): Logger {
+        this.write_batch();
+        let b = bytes;
+        if (b > 4096) { b = 4096; }
+        if (b < 0) { b = 0; }
+        this.bat_max = b;
+        if (b > 0 && this.bat == null) { this.bat = new StringBuilder(4096); }
+        return this;
+    }
+
+    // Write what is waiting: a toWriter() sink's buffer, and a batch.
     fn flush(): Logger {
         if (this.out != null) { this.out.flush(); }
+        this.write_batch();
         return this;
     }
+
+    fn write_batch() {
+        if (this.bat == null || this.bat.len() == 0) { return; }
+        let fd = this.fd;
+        if (fd < 0) { fd = 1; }
+        if (vlog_write(fd as i32, this.bat.cstr(), this.bat.len() as i64) < 0) {
+            print(this.bat.toString().trim_end());
+        }
+        this.bat.clear();
+    }
+
     fn close() {
+        this.write_batch();
         if (this.out != null) {
             this.out.close();
             this.out = null;
+        }
+        if (this.fd >= 0) {
+            vlog_close(this.fd as i32);
+            this.fd = -1;
         }
     }
 
@@ -317,8 +376,17 @@ export class Logger {
         else { line = this.renderText(level, msg); }
         this.dropFields();
         this.written += 1;
-        if (this.out != null) { this.out.write(line).write("\n"); }
-        else { print(line); }
+        // The record and its newline in one piece: a toWriter() flush then
+        // falls between records, and a direct write is one record.
+        let rec = line + "\n";
+        if (this.out != null) { this.out.write(rec); return; }
+        if (this.bat_max > 0) {
+            if (this.bat.len() + rec.len > this.bat_max) { this.write_batch(); }
+            if (rec.len < this.bat_max) { this.bat.append(rec); return; }
+        }
+        let fd = this.fd;
+        if (fd < 0) { fd = 1; }
+        if (vlog_write(fd as i32, rec.cstr(), rec.len as i64) < 0) { print(line); }
     }
 
     fn dropFields() {

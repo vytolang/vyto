@@ -1649,6 +1649,11 @@ export class Server {
     // Drain budget. stop() switches the reactor from serving to draining:
     // it stops accepting and finishes what is in flight, up to this long.
     drain_ms: int;
+    // onIdle(): run when the reactor is about to wait for the next event, when
+    // its loop ends, and before each fork. A buffered log is what wants it:
+    // flushed here, its records reach the file once per turn, whole, and none
+    // is copied into a forked worker or left behind when a worker exits.
+    idle_hooks: fn()[];
 
     // Signals. run() and runSingle() -- where the server IS the program --
     // install counting handlers for SIGTERM and SIGINT (withSignalDrain,
@@ -1716,6 +1721,7 @@ export class Server {
         this.fd_drop = null;
         this.stats = new ServerStats();
         this.drain_ms = 10000;
+        this.idle_hooks = [];
         this.draining = false;
         this.sig_drain = true;
         this.signals_on = false;
@@ -2517,6 +2523,7 @@ export class Server {
     fn reactor(listener: Socket, max_conns: int): bool {
         if (!this.start_on(listener, max_conns)) { return false; }
         while (this.step(1000) >= 0) { }
+        this.run_idle();
         return true;
     }
 
@@ -2656,6 +2663,7 @@ export class Server {
             }
         }
 
+        if (this.idle_hooks.len > 0) { this.run_idle(); }
         let n = poll.wait(timeout_ms);
         if (n < 0) { rx.done = true; return -1; }
 
@@ -3380,6 +3388,7 @@ export class Server {
         let kids: int[] = [];
         let born: int[] = [];          // fork time per worker, for the backoff
         for (let i in 0..n) {
+            this.run_idle();
             let pid = fork() as int;
             if (pid == 0) { this.worker_main(); vt_srv_worker_exit(0 as i32); }
             if (pid < 0) { break; }
@@ -3447,6 +3456,7 @@ export class Server {
                 backoff = CRASH_BACKOFF_MIN_MS;
             }
 
+            this.run_idle();
             let pid = fork() as int;
             if (pid == 0) { this.worker_main(); vt_srv_worker_exit(0 as i32); }
             if (pid > 0) {
@@ -3545,6 +3555,11 @@ export class Server {
     fn stop() { this.running = false; }
 
     fn withDrainMs(ms: int): Server { this.drain_ms = ms; return this; }
+
+    // Run `f` whenever the reactor is about to wait, when its loop ends, and
+    // before a fork (see idle_hooks).
+    fn onIdle(f: fn()): Server { this.idle_hooks.push(f); return this; }
+    fn run_idle() { for (let f in this.idle_hooks) { f(); } }
 
     // Whether run() and runSingle() install the SIGTERM/SIGINT handlers that
     // drain (default true). Off: the signals keep their default action, and

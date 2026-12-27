@@ -157,6 +157,13 @@ keeps its signals; `drainOnSignals()` opts in. A worker's buffered log lines
 are flushed before it exits (they used to be lost when stdout was a file).
 `tests/suite/server_signal.sh` checks all of it.
 
+**Idle hook** (2026-12-27). `onIdle(fn())` runs just before the reactor waits
+for its next event, when its loop ends, and before each fork. It exists for a
+buffered log: a `vyto/util/log` `Logger` with `batched()` flushed here writes
+each turn's records in one write, whole, so the workers sharing a log never
+tear each other's lines; none waits on an idle server; none is copied into a
+forked worker. vytoweb's access log uses it.
+
 What is genuinely still missing, and each is core:
 
 - **Chunked request bodies** (501, above).
