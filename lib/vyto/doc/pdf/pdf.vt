@@ -1,0 +1,814 @@
+// vyto/doc/pdf — write PDF files: text in the standard fonts, lines, boxes,
+// pictures and QR codes, on as many pages as you like.
+//
+//     import { Pdf, HELVETICA, HELVETICA_BOLD } from "vyto/doc/pdf";
+//
+//     let doc = new Pdf();
+//     doc.title = "Invoice INV-0012";
+//     let p = doc.a4();
+//     p.font(HELVETICA_BOLD, 18.0);
+//     p.text(56.0, 80.0, "INVOICE");
+//     p.font(HELVETICA, 10.0);
+//     p.text_right(539.0, 80.0, "KES 1,160.00");
+//     p.line(56.0, 90.0, 539.0, 90.0, 0.5);
+//     let data = doc.bytes();          // null when doc.error() says why
+//
+// Coordinates are points (1/72 inch) from the page's TOP-LEFT corner, y
+// growing down, the way a layout is written; the writer flips them. A text's
+// y is its baseline.
+//
+// ---- fonts ----
+//
+// Phase 1 uses the PDF standard fonts, Helvetica and Courier, which every
+// reader carries: nothing is embedded and a page of text is a couple of KB.
+// Their character set is WinAnsi (Windows-1252): Latin-1 plus € ‘ ’ “ ” – —
+// … • ™ Š š Ž ž Œ œ Ÿ and a few more. Text is UTF-8 as always; a character
+// outside WinAnsi prints as "?" and is listed in doc.unmapped(), so a caller
+// can notice instead of shipping question marks. The minus sign U+2212 prints
+// as a hyphen. Widths come from Adobe's AFM files (metrics.vt), so width_of()
+// and wrap() measure what a reader will draw.
+//
+// ---- what is written ----
+//
+// PDF 1.4: one object per catalog, page tree, info, font, page, content and
+// picture; an xref of exact byte offsets; a trailer. Content streams are
+// deflated (vyto/compress) unless doc.compress is false, which keeps them
+// readable for debugging. Output is deterministic: the same calls and the
+// same doc.created give the same bytes.
+//
+// Bounded on purpose: at most MAX_PAGES pages and MAX_BYTES of drawing (or
+// less, doc.limit_bytes(n)), and pictures at most MAX_IMAGE_SIDE pixels a
+// side. Past any of them the
+// document records an error, stops drawing, and bytes() returns null.
+import { StringBuilder } from "vyto/util/text";
+import { zlib_compress, compressAvailable } from "vyto/compress";
+import { unixSec } from "vyto/util/time";
+import { QrCode } from "vyto/media/qr";
+import { helvetica_widths, helvetica_bold_widths, HELVETICA_ASCENT, HELVETICA_DESCENT,
+         HELVETICA_CAP_HEIGHT, HELVETICA_BOLD_CAP_HEIGHT, COURIER_WIDTH } from "vyto/doc/pdf/metrics";
+
+export const HELVETICA: int = 0;
+export const HELVETICA_BOLD: int = 1;
+export const HELVETICA_OBLIQUE: int = 2;
+export const HELVETICA_BOLD_OBLIQUE: int = 3;
+export const COURIER: int = 4;
+export const COURIER_BOLD: int = 5;
+const FONT_COUNT: int = 6;
+
+// Page sizes, points.
+export const A4_WIDTH: float = 595.28;
+export const A4_HEIGHT: float = 841.89;
+export const A5_WIDTH: float = 419.53;
+export const A5_HEIGHT: float = 595.28;
+export const LETTER_WIDTH: float = 612.0;
+export const LETTER_HEIGHT: float = 792.0;
+export const MM: float = 2.834645669;     // points per millimetre
+
+export const MAX_PAGES: int = 1000;
+export const MAX_BYTES: int = 67108864;   // 64 MiB of drawing and pictures
+export const MAX_IMAGE_SIDE: int = 8000;
+
+const QMARK: int = 63;
+
+fn base_font(f: int): string {
+    if (f == HELVETICA_BOLD) { return "Helvetica-Bold"; }
+    if (f == HELVETICA_OBLIQUE) { return "Helvetica-Oblique"; }
+    if (f == HELVETICA_BOLD_OBLIQUE) { return "Helvetica-BoldOblique"; }
+    if (f == COURIER) { return "Courier"; }
+    if (f == COURIER_BOLD) { return "Courier-Bold"; }
+    return "Helvetica";
+}
+
+// ---- WinAnsi ------------------------------------------------------------------
+
+// The code points WinAnsi puts in 0x80..0x9F, and the minus sign.
+fn winansi_extra(cp: int): int {
+    if (cp == 0x20AC) { return 0x80; }   // €
+    if (cp == 0x201A) { return 0x82; }
+    if (cp == 0x0192) { return 0x83; }
+    if (cp == 0x201E) { return 0x84; }
+    if (cp == 0x2026) { return 0x85; }   // …
+    if (cp == 0x2020) { return 0x86; }
+    if (cp == 0x2021) { return 0x87; }
+    if (cp == 0x02C6) { return 0x88; }
+    if (cp == 0x2030) { return 0x89; }
+    if (cp == 0x0160) { return 0x8A; }   // Š
+    if (cp == 0x2039) { return 0x8B; }
+    if (cp == 0x0152) { return 0x8C; }   // Œ
+    if (cp == 0x017D) { return 0x8E; }   // Ž
+    if (cp == 0x2018) { return 0x91; }   // ‘
+    if (cp == 0x2019) { return 0x92; }   // ’
+    if (cp == 0x201C) { return 0x93; }   // “
+    if (cp == 0x201D) { return 0x94; }   // ”
+    if (cp == 0x2022) { return 0x95; }   // •
+    if (cp == 0x2013) { return 0x96; }   // –
+    if (cp == 0x2014) { return 0x97; }   // —
+    if (cp == 0x02DC) { return 0x98; }
+    if (cp == 0x2122) { return 0x99; }   // ™
+    if (cp == 0x0161) { return 0x9A; }   // š
+    if (cp == 0x203A) { return 0x9B; }
+    if (cp == 0x0153) { return 0x9C; }   // œ
+    if (cp == 0x017E) { return 0x9E; }   // ž
+    if (cp == 0x0178) { return 0x9F; }   // Ÿ
+    if (cp == 0x2212) { return 0x2D; }   // − as a hyphen
+    return -1;
+}
+
+// The byte length of the UTF-8 sequence at s[i], 1 for a byte that does not
+// start a well-formed one.
+fn utf8_len(s: string, i: int): int {
+    let b = s[i] as int;
+    let n = 1;
+    if (b >= 0xC2 && b <= 0xDF) { n = 2; }
+    else if (b >= 0xE0 && b <= 0xEF) { n = 3; }
+    else if (b >= 0xF0 && b <= 0xF4) { n = 4; }
+    if (i + n > s.len) { return 1; }
+    for (let k in 1..n) {
+        if (((s[i + k] as int) & 0xC0) != 0x80) { return 1; }
+    }
+    return n;
+}
+
+// The code point of the n-byte sequence at s[i] (n from utf8_len); -1 for a
+// lone byte >= 0x80, which is not text.
+fn utf8_cp(s: string, i: int, n: int): int {
+    let b = s[i] as int;
+    if (n == 1) {
+        if (b >= 0x80) { return -1; }
+        return b;
+    }
+    let cp = 0;
+    if (n == 2) { cp = b & 0x1F; }
+    else if (n == 3) { cp = b & 0x0F; }
+    else { cp = b & 0x07; }
+    for (let k in 1..n) { cp = (cp << 6) | ((s[i + k] as int) & 0x3F); }
+    return cp;
+}
+
+// The WinAnsi code for a code point, -1 when there is none. Tab is a space;
+// other controls have no glyph.
+export fn winansi_code(cp: int): int {
+    if (cp == 9) { return 32; }
+    if (cp >= 32 && cp <= 126) { return cp; }
+    if (cp >= 0xA0 && cp <= 0xFF) { return cp; }
+    return winansi_extra(cp);
+}
+
+// ---- number and string syntax -------------------------------------------------
+
+// A PDF number: at most three decimals, no exponent, no trailing zeros.
+export fn pdf_num(v: float): string {
+    let neg = v < 0.0;
+    let a = v;
+    if (neg) { a = -v; }
+    let m = (a * 1000.0 + 0.5) as int;
+    let s = `{m / 1000}`;
+    let fp = m % 1000;
+    if (fp != 0) {
+        let f = `{fp + 1000}`.slice(1, 4);
+        while (f.len > 0 && f[f.len - 1] == 48) { f = f.slice(0, f.len - 1); }
+        s = s + "." + f;
+    }
+    if (neg && m != 0) { return "-" + s; }
+    return s;
+}
+
+fn octal3(n: int): string { return `\\{(n >> 6) & 7}{(n >> 3) & 7}{n & 7}`; }
+
+// A literal string of WinAnsi codes: ( ) \ escaped, everything outside
+// printable ASCII as an octal escape, so content streams are plain ASCII.
+fn literal(codes: int[]): string {
+    let sb = new StringBuilder(codes.len + 8);
+    sb.appendByte(40);
+    for (let c in codes) {
+        if (c == 40 || c == 41 || c == 92) { sb.appendByte(92); sb.appendByte(c); }
+        else if (c < 32 || c > 126) { sb.append(octal3(c)); }
+        else { sb.appendByte(c); }
+    }
+    sb.appendByte(41);
+    return sb.toString();
+}
+
+fn hex2(n: int): string {
+    let d = "0123456789ABCDEF";
+    return d.slice((n >> 4) & 15, ((n >> 4) & 15) + 1) + d.slice(n & 15, (n & 15) + 1);
+}
+
+// A text string for /Info: a literal when it is printable ASCII, otherwise
+// UTF-16BE with its byte-order mark, which is how PDF spells Unicode there.
+fn info_string(s: string): string {
+    let ascii = true;
+    for (let i in 0..s.len) {
+        let b = s[i] as int;
+        if (b < 32 || b > 126) { ascii = false; }
+    }
+    if (ascii) {
+        let codes: int[] = [];
+        for (let i in 0..s.len) { codes.push(s[i] as int); }
+        return literal(codes);
+    }
+    let sb = new StringBuilder(s.len * 4 + 8);
+    sb.append("<FEFF");
+    let i = 0;
+    while (i < s.len) {
+        let n = utf8_len(s, i);
+        let cp = utf8_cp(s, i, n);
+        if (cp < 0) { cp = 0xFFFD; }
+        if (cp >= 0x10000) {
+            let v = cp - 0x10000;
+            let hi = 0xD800 + (v >> 10);
+            let lo = 0xDC00 + (v & 0x3FF);
+            sb.append(hex2(hi >> 8)).append(hex2(hi & 255)).append(hex2(lo >> 8)).append(hex2(lo & 255));
+        } else {
+            sb.append(hex2(cp >> 8)).append(hex2(cp & 255));
+        }
+        i += n;
+    }
+    sb.append(">");
+    return sb.toString();
+}
+
+fn pad2(n: int): string {
+    if (n < 10) { return `0{n}`; }
+    return `{n}`;
+}
+
+// D:YYYYMMDDHHmmSSZ for a time in Unix seconds (UTC).
+export fn pdf_date(unix: int): string {
+    let days = unix / 86400;
+    let secs = unix % 86400;
+    if (secs < 0) { secs += 86400; days -= 1; }
+    // days to civil (Howard Hinnant's algorithm)
+    let z = days + 719468;
+    let era = z / 146097;
+    if (z < 0) { era = (z - 146096) / 146097; }
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + 3;
+    if (mp >= 10) { m = mp - 9; }
+    if (m <= 2) { y += 1; }
+    return `D:{y}{pad2(m)}{pad2(d)}{pad2(secs / 3600)}{pad2((secs / 60) % 60)}{pad2(secs % 60)}Z`;
+}
+
+// ---- the document's shared state ------------------------------------------------
+
+// What pages and the document both write to. Pages hold it, not the
+// document, so no page points back at its owner.
+class DocState {
+    used: bool[];        // per font
+    unmapped: string[];  // distinct characters that printed as "?"
+    error: string;
+    size: int;           // bytes of drawing and pictures so far
+    limit: int;          // MAX_BYTES, or less (Pdf.limit_bytes)
+    reg: int[];
+    bold: int[];
+    images: PdfPicture[];
+
+    fn init() {
+        this.used = [];
+        for (let i in 0..FONT_COUNT) { this.used.push(false); }
+        this.unmapped = [];
+        this.error = "";
+        this.size = 0;
+        this.limit = MAX_BYTES;
+        this.reg = helvetica_widths();
+        this.bold = helvetica_bold_widths();
+        this.images = [];
+    }
+
+    fn fail(why: string) {
+        if (this.error == "") { this.error = why; }
+    }
+
+    fn take(n: int): bool {
+        if (this.error != "") { return false; }
+        if (this.size + n > this.limit) {
+            this.fail(`the document is over {this.limit} bytes`);
+            return false;
+        }
+        this.size += n;
+        return true;
+    }
+
+    fn note_unmapped(ch: string) {
+        if (this.unmapped.len >= 32) { return; }
+        for (let u in this.unmapped) { if (u == ch) { return; } }
+        this.unmapped.push(ch);
+    }
+
+    // The WinAnsi codes of a UTF-8 string; what has none becomes "?".
+    fn encode(s: string): int[] {
+        let out: int[] = [];
+        out.reserve(s.len);
+        let i = 0;
+        while (i < s.len) {
+            let n = utf8_len(s, i);
+            let code = -1;
+            let cp = utf8_cp(s, i, n);
+            if (cp >= 0) { code = winansi_code(cp); }
+            if (code < 0) {
+                code = QMARK;
+                this.note_unmapped(s.slice(i, i + n));
+            }
+            out.push(code);
+            i += n;
+        }
+        return out;
+    }
+
+    // Width of WinAnsi codes in 1/1000 em.
+    fn units(font: int, codes: int[]): int {
+        if (font == COURIER || font == COURIER_BOLD) { return codes.len * COURIER_WIDTH; }
+        let t = this.reg;
+        if (font == HELVETICA_BOLD || font == HELVETICA_BOLD_OBLIQUE) { t = this.bold; }
+        let w = 0;
+        for (let c in codes) {
+            let k = c;
+            if (k < 32 || k > 255 || t[k - 32] < 0) { k = QMARK; }
+            w += t[k - 32];
+        }
+        return w;
+    }
+}
+
+// ---- pictures -----------------------------------------------------------------
+
+// A picture added to a document: its RGB rows deflated, and its alpha as a
+// grey soft mask when any pixel is not opaque.
+class PdfPicture {
+    w: int;
+    h: int;
+    rgb: byte[];
+    alpha: byte[];      // empty when opaque
+    deflated: bool;
+    fn init(w: int, h: int, rgb: byte[], alpha: byte[], deflated: bool) {
+        this.w = w;
+        this.h = h;
+        this.rgb = rgb;
+        this.alpha = alpha;
+        this.deflated = deflated;
+    }
+}
+
+// ---- a page -------------------------------------------------------------------
+
+export class Page {
+    width: float;
+    height: float;
+    st: DocState;
+    out: StringBuilder;
+    font_id: int;
+    font_size: float;
+    fill: int;           // 0xRRGGBB, for text and filled shapes
+    stroke: int;         // 0xRRGGBB, for lines and outlines
+    fill_out: int;       // what the stream last set, -1 for nothing yet
+    stroke_out: int;
+    width_out: float;
+    uses_image: bool[];
+
+    fn init(st: DocState, w: float, h: float) {
+        this.st = st;
+        this.width = w;
+        this.height = h;
+        this.out = new StringBuilder(1024);
+        this.font_id = HELVETICA;
+        this.font_size = 10.0;
+        this.fill = 0;
+        this.stroke = 0;
+        this.fill_out = -1;
+        this.stroke_out = -1;
+        this.width_out = -1.0;
+        this.uses_image = [];
+    }
+
+    fn emit(s: string) {
+        if (this.st.take(s.len)) { this.out.append(s); }
+    }
+
+    fn y_of(y: float): float { return this.height - y; }
+
+    fn rgb(c: int): string {
+        return pdf_num(((c >> 16) & 255) as float / 255.0) + " " +
+               pdf_num(((c >> 8) & 255) as float / 255.0) + " " +
+               pdf_num((c & 255) as float / 255.0);
+    }
+
+    fn set_fill(): string {
+        if (this.fill_out == this.fill) { return ""; }
+        this.fill_out = this.fill;
+        return this.rgb(this.fill) + " rg ";
+    }
+
+    fn set_stroke(lw: float): string {
+        let s = "";
+        if (this.stroke_out != this.stroke) {
+            this.stroke_out = this.stroke;
+            s = this.rgb(this.stroke) + " RG ";
+        }
+        if (this.width_out != lw) {
+            this.width_out = lw;
+            s = s + pdf_num(lw) + " w ";
+        }
+        return s;
+    }
+
+    // The font and size for the text that follows. A size <= 0 keeps the
+    // current one; an unknown font is Helvetica.
+    fn font(f: int, size: float) {
+        let id = f;
+        if (id < 0 || id >= FONT_COUNT) { id = HELVETICA; }
+        this.font_id = id;
+        if (size > 0.0) { this.font_size = size; }
+    }
+
+    // Fill colour (text, fill_rect, qr) and stroke colour (line, rect), 0xRRGGBB.
+    fn color(rgb: int) { this.fill = rgb & 0xFFFFFF; }
+    fn stroke_color(rgb: int) { this.stroke = rgb & 0xFFFFFF; }
+
+    // Width of `s` in the current font and size, points.
+    fn width_of(s: string): float {
+        let codes = this.st.encode(s);
+        return (this.st.units(this.font_id, codes) as float) * this.font_size / 1000.0;
+    }
+
+    // The distance between baselines this font and size wants: 1.2 em.
+    fn line_height(): float { return this.font_size * 1.2; }
+
+    // Cap height of the current font, points: how far above the baseline a
+    // capital reaches, for centring text in a box.
+    fn cap_height(): float {
+        let u = HELVETICA_CAP_HEIGHT;
+        if (this.font_id == HELVETICA_BOLD || this.font_id == HELVETICA_BOLD_OBLIQUE) { u = HELVETICA_BOLD_CAP_HEIGHT; }
+        if (this.font_id == COURIER || this.font_id == COURIER_BOLD) { u = 571; }
+        return (u as float) * this.font_size / 1000.0;
+    }
+
+    fn draw_codes(x: float, y: float, codes: int[]) {
+        if (codes.len == 0) { return; }
+        this.st.used[this.font_id] = true;
+        this.emit(this.set_fill() + `BT /F{this.font_id} ` + pdf_num(this.font_size) + " Tf " +
+                  pdf_num(x) + " " + pdf_num(this.y_of(y)) + " Td " + literal(codes) + " Tj ET\n");
+    }
+
+    // Text starting at x, baseline y. Returns where it ends, for a run that
+    // continues in another font.
+    fn text(x: float, y: float, s: string): float {
+        let codes = this.st.encode(s);
+        this.draw_codes(x, y, codes);
+        return x + (this.st.units(this.font_id, codes) as float) * this.font_size / 1000.0;
+    }
+
+    // Text ending at x.
+    fn text_right(x: float, y: float, s: string) {
+        let codes = this.st.encode(s);
+        let w = (this.st.units(this.font_id, codes) as float) * this.font_size / 1000.0;
+        this.draw_codes(x - w, y, codes);
+    }
+
+    // Text centred on x.
+    fn text_center(x: float, y: float, s: string) {
+        let codes = this.st.encode(s);
+        let w = (this.st.units(this.font_id, codes) as float) * this.font_size / 1000.0;
+        this.draw_codes(x - w / 2.0, y, codes);
+    }
+
+    // Break `s` into lines no wider than `width` in the current font: at
+    // spaces where it can, inside a word only when the word alone is too
+    // wide, and always at "\n". The lines are the caller's to draw.
+    fn wrap(s: string, width: float): string[] {
+        let lines: string[] = [];
+        for (let para in s.split("\n")) {
+            let line = "";
+            for (let word in para.split(" ")) {
+                if (word == "") { continue; }
+                let cand = word;
+                if (line != "") { cand = line + " " + word; }
+                if (this.width_of(cand) <= width) { line = cand; continue; }
+                if (line != "") { lines.push(line); line = ""; }
+                if (this.width_of(word) <= width) { line = word; continue; }
+                // a word wider than the line: cut it between characters
+                let i = 0;
+                while (i < word.len) {
+                    let n = utf8_len(word, i);
+                    let next = line + word.slice(i, i + n);
+                    if (line != "" && this.width_of(next) > width) {
+                        lines.push(line);
+                        line = word.slice(i, i + n);
+                    } else {
+                        line = next;
+                    }
+                    i += n;
+                }
+            }
+            lines.push(line);
+        }
+        return lines;
+    }
+
+    // A straight line `lw` points thick, in the stroke colour.
+    fn line(x1: float, y1: float, x2: float, y2: float, lw: float) {
+        this.emit(this.set_stroke(lw) + pdf_num(x1) + " " + pdf_num(this.y_of(y1)) + " m " +
+                  pdf_num(x2) + " " + pdf_num(this.y_of(y2)) + " l S\n");
+    }
+
+    fn box(x: float, y: float, w: float, h: float): string {
+        return pdf_num(x) + " " + pdf_num(this.y_of(y + h)) + " " + pdf_num(w) + " " + pdf_num(h) + " re";
+    }
+
+    // The outline of a box whose top-left corner is (x, y).
+    fn rect(x: float, y: float, w: float, h: float, lw: float) {
+        this.emit(this.set_stroke(lw) + this.box(x, y, w, h) + " S\n");
+    }
+
+    // A box filled with the fill colour.
+    fn fill_rect(x: float, y: float, w: float, h: float) {
+        this.emit(this.set_fill() + this.box(x, y, w, h) + " f\n");
+    }
+
+    // A QR code with its top-left module at (x, y), each module `module`
+    // points square, in the fill colour. The quiet zone (four modules of
+    // white round the symbol) is the caller's to leave. Dark runs on a row
+    // are one rectangle, so a symbol is a few hundred, not thousands.
+    fn qr(q: QrCode, x: float, y: float, module: float) {
+        if (q == null) { return; }
+        let sb = new StringBuilder(4096);
+        sb.append(this.set_fill());
+        for (let row in 0..q.size) {
+            let col = 0;
+            while (col < q.size) {
+                if (!q.get(col, row)) { col += 1; continue; }
+                let start = col;
+                while (col < q.size && q.get(col, row)) { col += 1; }
+                sb.append(this.box(x + (start as float) * module, y + (row as float) * module,
+                                   ((col - start) as float) * module, module)).append("\n");
+            }
+        }
+        sb.append("f\n");
+        this.emit(sb.toString());
+    }
+
+    // Picture `id` (from doc.image) in the box whose top-left is (x, y).
+    fn image(id: int, x: float, y: float, w: float, h: float) {
+        if (id < 0 || id >= this.st.images.len) { return; }
+        while (this.uses_image.len < this.st.images.len) { this.uses_image.push(false); }
+        this.uses_image[id] = true;
+        this.emit("q " + pdf_num(w) + " 0 0 " + pdf_num(h) + " " + pdf_num(x) + " " +
+                  pdf_num(this.y_of(y + h)) + ` cm /Im{id} Do Q` + "\n");
+    }
+}
+
+// ---- the document -------------------------------------------------------------
+
+class ByteOut {
+    b: byte[];
+    fn init(cap: int) { this.b = []; this.b.reserve(cap); }
+    fn text(s: string) { for (let i in 0..s.len) { this.b.push(s[i] as byte); } }
+    fn raw(x: byte[]) { this.b.extend(x); }
+    fn pos(): int { return this.b.len; }
+}
+
+fn ascii_bytes(s: string): byte[] {
+    let b = bytes(s.len);
+    for (let i in 0..s.len) { b[i] = s[i] as byte; }
+    return b;
+}
+
+fn pad10(n: int): string {
+    let s = `{n}`;
+    while (s.len < 10) { s = "0" + s; }
+    return s;
+}
+
+export class Pdf {
+    title: string;
+    author: string;
+    subject: string;
+    creator: string;
+    created: int;        // Unix seconds for /CreationDate; -1 = when bytes() runs
+    compress: bool;      // deflate content streams (on by default)
+    pages: Page[];
+    st: DocState;
+
+    fn init() {
+        this.title = "";
+        this.author = "";
+        this.subject = "";
+        this.creator = "";
+        this.created = -1;
+        this.compress = true;
+        this.pages = [];
+        this.st = new DocState();
+    }
+
+    // A new page `w` by `h` points, after the others.
+    fn page(w: float, h: float): Page {
+        let p = new Page(this.st, w, h);
+        if (w <= 0.0 || h <= 0.0 || w > 14400.0 || h > 14400.0) {
+            this.st.fail("a page must be between 1 and 14400 points a side");
+            return p;
+        }
+        if (this.pages.len >= MAX_PAGES) {
+            this.st.fail(`the document is over {MAX_PAGES} pages`);
+            return p;
+        }
+        this.pages.push(p);
+        return p;
+    }
+
+    fn a4(): Page { return this.page(A4_WIDTH, A4_HEIGHT); }
+    fn a5(): Page { return this.page(A5_WIDTH, A5_HEIGHT); }
+    fn letter(): Page { return this.page(LETTER_WIDTH, LETTER_HEIGHT); }
+
+    // Add a picture: `pixels` 0xAARRGGBB, row-major, w * h of them (the
+    // layout of vyto/media/image's Image.pixels). Returns its id for
+    // page.image(), or -1 when the size is wrong or too large. One picture
+    // drawn on many pages is stored once.
+    fn image(w: int, h: int, pixels: i32[]): int {
+        if (this.st.error != "") { return -1; }
+        if (w <= 0 || h <= 0 || w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE || pixels == null || pixels.len != w * h) {
+            this.st.fail("a picture's size does not match its pixels, or is over the limit");
+            return -1;
+        }
+        let n = w * h;
+        let rgb = bytes(n * 3);
+        let a = bytes(n);
+        let opaque = true;
+        for (let i in 0..n) {
+            let px = pixels[i] as int;
+            rgb[i * 3] = ((px >> 16) & 255) as byte;
+            rgb[i * 3 + 1] = ((px >> 8) & 255) as byte;
+            rgb[i * 3 + 2] = (px & 255) as byte;
+            let al = (px >> 24) & 255;
+            a[i] = al as byte;
+            if (al != 255) { opaque = false; }
+        }
+        if (opaque) { a = bytes(0); }
+        let deflated = false;
+        if (compressAvailable()) {
+            let z = zlib_compress(rgb, 9);
+            let za = bytes(0);
+            if (!opaque) { za = zlib_compress(a, 9); }
+            if (z.len > 0 && (opaque || za.len > 0)) { rgb = z; a = za; deflated = true; }
+        }
+        if (!this.st.take(rgb.len + a.len)) { return -1; }
+        this.st.images.push(new PdfPicture(w, h, rgb, a, deflated));
+        return this.st.images.len - 1;
+    }
+
+    // Lower the size limit below MAX_BYTES, for a caller that wants a
+    // tighter bound (a server rendering what a request asked for). It can
+    // only go down.
+    fn limit_bytes(n: int) {
+        if (n >= 0 && n < this.st.limit) { this.st.limit = n; }
+    }
+
+    // Why the document cannot be written, "" while it can.
+    fn error(): string { return this.st.error; }
+
+    // Characters that had no glyph and printed as "?" (at most 32, each once).
+    fn unmapped(): string[] { return this.st.unmapped; }
+
+    fn stream(dict: string, data: byte[], deflated: bool): ByteOut {
+        let o = new ByteOut(data.len + 96);
+        let f = "";
+        if (deflated) { f = " /Filter /FlateDecode"; }
+        o.text(`<< {dict}/Length {data.len}{f} >>` + "\nstream\n");
+        o.raw(data);
+        o.text("\nendstream");
+        return o;
+    }
+
+    // The file, or null when error() says why it cannot be written.
+    fn bytes(): byte[] {
+        if (this.st.error != "") { return null; }
+        if (this.pages.len == 0) {
+            this.st.fail("the document has no pages");
+            return null;
+        }
+        let when = this.created;
+        if (when < 0) { when = unixSec() as int; }
+
+        // 1 catalog, 2 page tree, 3 info, then the fonts used, the pictures
+        // (each with its mask), and a page and its content per page.
+        let font_obj: int[] = [];
+        let next = 4;
+        for (let f in 0..FONT_COUNT) {
+            if (this.st.used[f]) { font_obj.push(next); next += 1; } else { font_obj.push(0); }
+        }
+        let img_obj: int[] = [];
+        let mask_obj: int[] = [];
+        for (let im in this.st.images) {
+            img_obj.push(next);
+            next += 1;
+            if (im.alpha.len > 0) { mask_obj.push(next); next += 1; } else { mask_obj.push(0); }
+        }
+        let first_page = next;
+
+        let fonts = "";
+        for (let f in 0..FONT_COUNT) {
+            if (font_obj[f] > 0) { fonts = fonts + ` /F{f} {font_obj[f]} 0 R`; }
+        }
+
+        let out = new ByteOut(4096 + this.st.size);
+        out.text("%PDF-1.4\n%");
+        let mark: byte[] = [0xE2 as byte, 0xE3 as byte, 0xCF as byte, 0xD3 as byte, 10 as byte];
+        out.raw(mark);
+        let offsets: int[] = [0];
+
+        obj_start(out, offsets, 1);
+        out.text("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        obj_start(out, offsets, 2);
+        let kids = "";
+        for (let i in 0..this.pages.len) {
+            if (i > 0) { kids = kids + " "; }
+            kids = kids + `{first_page + 2 * i} 0 R`;
+        }
+        out.text(`<< /Type /Pages /Kids [{kids}] /Count {this.pages.len} >>` + "\nendobj\n");
+
+        obj_start(out, offsets, 3);
+        let info = "<< /Producer (vyto/doc/pdf) /CreationDate (" + pdf_date(when) + ")";
+        if (this.title != "") { info = info + " /Title " + info_string(this.title); }
+        if (this.author != "") { info = info + " /Author " + info_string(this.author); }
+        if (this.subject != "") { info = info + " /Subject " + info_string(this.subject); }
+        if (this.creator != "") { info = info + " /Creator " + info_string(this.creator); }
+        out.text(info + " >>\nendobj\n");
+
+        for (let f in 0..FONT_COUNT) {
+            if (font_obj[f] == 0) { continue; }
+            obj_start(out, offsets, font_obj[f]);
+            out.text("<< /Type /Font /Subtype /Type1 /BaseFont /" + base_font(f) +
+                     " /Encoding /WinAnsiEncoding >>\nendobj\n");
+        }
+
+        for (let k in 0..this.st.images.len) {
+            let im = this.st.images[k];
+            obj_start(out, offsets, img_obj[k]);
+            let smask = "";
+            if (mask_obj[k] > 0) { smask = ` /SMask {mask_obj[k]} 0 R`; }
+            out.raw(this.stream(`/Type /XObject /Subtype /Image /Width {im.w} /Height {im.h} ` +
+                                "/ColorSpace /DeviceRGB /BitsPerComponent 8" + smask + " ", im.rgb, im.deflated).b);
+            out.text("\nendobj\n");
+            if (mask_obj[k] > 0) {
+                obj_start(out, offsets, mask_obj[k]);
+                out.raw(this.stream(`/Type /XObject /Subtype /Image /Width {im.w} /Height {im.h} ` +
+                                    "/ColorSpace /DeviceGray /BitsPerComponent 8 ", im.alpha, im.deflated).b);
+                out.text("\nendobj\n");
+            }
+        }
+
+        let zip = this.compress && compressAvailable();
+        for (let i in 0..this.pages.len) {
+            let p = this.pages[i];
+            let pobj = first_page + 2 * i;
+            obj_start(out, offsets, pobj);
+            let xo = "";
+            for (let k in 0..p.uses_image.len) {
+                if (p.uses_image[k]) { xo = xo + ` /Im{k} {img_obj[k]} 0 R`; }
+            }
+            let res = "<< /Font <<" + fonts + " >>";
+            if (xo != "") { res = res + " /XObject <<" + xo + " >>"; }
+            res = res + " >>";
+            out.text("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + pdf_num(p.width) + " " +
+                     pdf_num(p.height) + "] /Resources " + res + ` /Contents {pobj + 1} 0 R >>` + "\nendobj\n");
+
+            obj_start(out, offsets, pobj + 1);
+            let body = ascii_bytes(p.out.toString());
+            let deflated = false;
+            if (zip && body.len > 0) {
+                let z = zlib_compress(body, 6);
+                if (z.len > 0) { body = z; deflated = true; }
+            }
+            out.raw(this.stream("", body, deflated).b);
+            out.text("\nendobj\n");
+        }
+
+        let count = first_page + 2 * this.pages.len;
+        let xref = out.pos();
+        out.text(`xref` + "\n" + `0 {count}` + "\n0000000000 65535 f \n");
+        for (let n in 1..count) { out.text(pad10(offsets[n]) + " 00000 n \n"); }
+        out.text("trailer\n" + `<< /Size {count} /Root 1 0 R /Info 3 0 R >>` + "\nstartxref\n" +
+                 `{xref}` + "\n%%EOF\n");
+        return out.b;
+    }
+
+    // Write the file to `path`. False when it cannot be written (error()
+    // says why when the document is the reason).
+    fn save(path: string): bool {
+        let b = this.bytes();
+        if (b == null) { return false; }
+        return writefile(path, strbytes(b, b.len));
+    }
+}
+
+// Record where object `n` starts. Objects are written in number order, so
+// offsets[n] is pushed exactly when n comes up.
+fn obj_start(out: ByteOut, offsets: int[], n: int) {
+    while (offsets.len <= n) { offsets.push(0); }
+    offsets[n] = out.pos();
+    out.text(`{n} 0 obj` + "\n");
+}

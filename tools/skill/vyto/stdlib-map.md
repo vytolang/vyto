@@ -95,6 +95,7 @@ args is_release byte_comp cthunk`.
 | Images: write / decode | `vyto/media/image` | stb, vendored. `vyto/media/image/decode` is the blend2d route |
 | Audio playback / alert sounds | `vyto/media/audio`, `vyto/media/audio/cue` | opening the device takes about 0.5 s, so do it at startup |
 | QR / barcodes | `vyto/media/qr`, `vyto/media/barcode` | pure Vyto |
+| PDF files (invoices, reports) | `vyto/doc/pdf` | pure Vyto; standard fonts (WinAnsi), `wrap`/`width_of`, lines, boxes, QR, pictures |
 | Animation clock | `vyto/anim` | outside the toolkit; inside it, `vyto/ui/anim` `Tween` |
 | Software 3D | `vyto/raster3d` | |
 | Android app | `vyto/mobile/android/*` | `ui`, `net`, `intl`, `storage`, `notify`, `haptics`, `manifest`… |

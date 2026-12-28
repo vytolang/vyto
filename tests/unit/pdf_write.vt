@@ -1,0 +1,280 @@
+// tests/unit/pdf_write.vt — vyto/doc/pdf.
+//
+// What these checks can prove, and what they cannot:
+//
+//  1. The FILE STRUCTURE, read back by a parser written here: startxref
+//     points at the xref, every xref offset lands on "N 0 obj" of its own
+//     number, every stream's /Length is its exact byte count, and the
+//     deflated content inflates to the drawing that was asked for. A wrong
+//     offset is the classic PDF writer bug; readers "repair" it silently, so
+//     only a check like this one sees it.
+//  2. KNOWN ANSWERS from outside the writer: Helvetica widths from Adobe's
+//     AFM (H 722, e 556, l 222, o 556; bold H 722, e 556, l 278, o 611), and
+//     the WinAnsi code of characters from the Windows-1252 table.
+//  3. The refusals: page and size limits, a picture whose pixels do not match.
+//
+// What they cannot prove is that a real reader agrees. tests/suite/pdf.sh
+// runs pdfinfo, pdftotext, pdffonts, ghostscript and pdftoppm on a sample.
+import { suite } from "vyto/dev/test";
+import { exitWith } from "vyto/dev/test/exit";
+import { zlib_decompress } from "vyto/compress";
+import { Pdf, Page, HELVETICA, HELVETICA_BOLD, COURIER, MAX_PAGES, MAX_BYTES,
+         winansi_code, pdf_num, pdf_date } from "vyto/doc/pdf";
+
+fn as_text(b: byte[]): string { return strbytes(b, b.len); }
+
+fn digits_at(s: string, i: int): int {
+    let v = 0;
+    let k = i;
+    while (k < s.len && s[k] >= 48 && s[k] <= 57) {
+        v = v * 10 + (s[k] as int - 48);
+        k += 1;
+    }
+    return v;
+}
+
+fn find_from(s: string, needle: string, at: int): int {
+    let i = at;
+    while (i + needle.len <= s.len) {
+        if (s.slice(i, i + needle.len) == needle) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+// "" when the structure holds, else what broke first.
+fn structure(b: byte[]): string {
+    if (b == null) { return "no bytes"; }
+    let s = as_text(b);
+    if (s.slice(0, 9) != "%PDF-1.4\n") { return "header"; }
+    if (s.slice(s.len - 6, s.len) != "%%EOF\n") { return "trailer end"; }
+    let sx = s.last_index_of("startxref\n");
+    if (sx < 0) { return "no startxref"; }
+    let xref = digits_at(s, sx + 10);
+    if (s.slice(xref, xref + 7) != "xref\n0 ") { return `startxref {xref} is not the xref`; }
+    let count = digits_at(s, xref + 7);
+    let e = find_from(s, "\n", xref + 7) + 1;
+    if (s.slice(e, e + 20) != "0000000000 65535 f \n") { return "free entry"; }
+    for (let n in 1..count) {
+        let at = e + 20 * n;
+        let off = digits_at(s, at);
+        if (s.slice(at + 10, at + 20) != " 00000 n \n") { return `xref entry {n} shape`; }
+        let head = `{n} 0 obj` + "\n";
+        if (s.slice(off, off + head.len) != head) { return `object {n} is not at {off}`; }
+    }
+    let tr = find_from(s, "trailer\n<< /Size ", xref);
+    if (tr < 0 || digits_at(s, tr + 17) != count) { return "trailer /Size"; }
+    // every stream: /Length is the byte count up to "\nendstream"
+    let i = 0;
+    while (true) {
+        let st = find_from(s, ">>\nstream\n", i);
+        if (st < 0) { break; }
+        let l = s.slice(0, st).last_index_of("/Length ");
+        if (l < 0) { return "stream without /Length"; }
+        let len = digits_at(s, l + 8);
+        let data = st + 10;
+        if (s.slice(data + len, data + len + 10) != "\nendstream") { return `stream at {st}: /Length {len} is wrong`; }
+        i = data + len;
+    }
+    return "";
+}
+
+// The drawing of page `k` (0-based), inflated when it is deflated.
+fn content(b: byte[], k: int): string {
+    let s = as_text(b);
+    let seen = 0;
+    let i = 0;
+    while (true) {
+        let p = find_from(s, "/Type /Page /Parent", i);
+        if (p < 0) { return "?no page"; }
+        if (seen == k) {
+            let c = find_from(s, "/Contents ", p);
+            let obj = digits_at(s, c + 10);
+            let at = find_from(s, "\n" + `{obj} 0 obj` + "\n", 0) + 1;
+            let st = find_from(s, ">>\nstream\n", at);
+            let dict = s.slice(at, st);
+            let len = digits_at(dict, dict.last_index_of("/Length ") + 8);
+            let raw = s.slice(st + 10, st + 10 + len);
+            if (dict.index_of("/FlateDecode") < 0) { return raw; }
+            let rb = bytes(raw.len);
+            for (let j in 0..raw.len) { rb[j] = raw[j] as byte; }
+            let r = zlib_decompress(rb);
+            if (!r.ok) { return "?inflate failed"; }
+            return as_text(r.data);
+        }
+        seen += 1;
+        i = p + 1;
+    }
+    return "?";
+}
+
+fn sample(created: int): Pdf {
+    let doc = new Pdf();
+    doc.title = "Sample";
+    doc.created = created;
+    let p = doc.a4();
+    p.font(HELVETICA_BOLD, 18.0);
+    p.text(56.0, 80.0, "INVOICE");
+    p.font(HELVETICA, 10.0);
+    p.text_right(539.0, 80.0, "KES 1,160.00");
+    p.color(0x0067A0);
+    p.fill_rect(56.0, 100.0, 483.0, 20.0);
+    p.line(56.0, 130.0, 539.0, 130.0, 0.5);
+    let q = doc.a4();
+    q.font(COURIER, 9.0);
+    q.text(56.0, 72.0, "second (page) \\ here");
+    return doc;
+}
+
+fn main() {
+    let t = suite("pdf_write");
+
+    t.section("numbers and dates");
+    t.eq("num_int", pdf_num(56.0), "56");
+    t.eq("num_frac", pdf_num(595.28), "595.28");
+    t.eq("num_round", pdf_num(0.33333), "0.333");
+    t.eq("num_neg", pdf_num(-1.5), "-1.5");
+    t.eq("num_neg_zero", pdf_num(-0.0001), "0");
+    t.eq("num_carry", pdf_num(1.9996), "2");
+    t.eq("date_epoch", pdf_date(0), "D:19700101000000Z");
+    t.eq("date_2026", pdf_date(1798416000), "D:20261228000000Z");
+    t.eq("date_leap", pdf_date(951782400 + 86399), "D:20000229235959Z");
+    t.eq("date_before_1970", pdf_date(-1), "D:19691231235959Z");
+
+    t.section("WinAnsi, against the Windows-1252 table");
+    t.eqInt("ascii_A", winansi_code(65), 65);
+    t.eqInt("e_acute", winansi_code(0xE9), 0xE9);
+    t.eqInt("euro", winansi_code(0x20AC), 0x80);
+    t.eqInt("left_dq", winansi_code(0x201C), 0x93);
+    t.eqInt("em_dash", winansi_code(0x2014), 0x97);
+    t.eqInt("S_caron", winansi_code(0x0160), 0x8A);
+    t.eqInt("Y_dieresis", winansi_code(0x0178), 0x9F);
+    t.eqInt("minus_hyphen", winansi_code(0x2212), 0x2D);
+    t.eqInt("tab_space", winansi_code(9), 32);
+    t.eqInt("cjk_none", winansi_code(0x4E2D), -1);
+    t.eqInt("control_none", winansi_code(1), -1);
+    t.eqInt("c1_gap_none", winansi_code(0x81), -1);
+
+    t.section("widths, against Adobe's AFM");
+    let d = new Pdf();
+    let p = d.a4();
+    p.font(HELVETICA, 1000.0);
+    t.eqFloat("hello_regular", p.width_of("Hello"), 2278.0, 0.001);
+    p.font(HELVETICA_BOLD, 1000.0);
+    t.eqFloat("hello_bold", p.width_of("Hello"), 722.0 + 556.0 + 278.0 + 278.0 + 611.0, 0.001);
+    p.font(HELVETICA, 12.0);
+    t.eqFloat("hello_12pt", p.width_of("Hello"), 27.336, 0.0001);
+    t.eqFloat("euro_width", p.width_of("€"), 556.0 * 12.0 / 1000.0, 0.0001);
+    t.eqFloat("e_acute_width", p.width_of("é"), 556.0 * 12.0 / 1000.0, 0.0001);
+    p.font(COURIER, 10.0);
+    t.eqFloat("courier_mono", p.width_of("iiiWWW"), 36.0, 0.0001);
+    t.eqFloat("unmapped_is_qmark", p.width_of("中"), 6.0, 0.0001);
+    t.eqStrArr("unmapped_listed", d.unmapped(), ["中"]);
+    p.font(COURIER, 10.0);
+    let _ = p.width_of("中中");
+    t.eqInt("unmapped_once", d.unmapped().len, 1);
+
+    t.section("wrap");
+    p.font(COURIER, 10.0);     // 6 pt a character: 10 characters is 60 pt
+    t.eqStrArr("wrap_words", p.wrap("aaa bbb ccc ddd", 45.0), ["aaa bbb", "ccc ddd"]);
+    t.eqStrArr("wrap_fits", p.wrap("aaa bbb", 42.0), ["aaa bbb"]);
+    t.eqStrArr("wrap_long_word", p.wrap("abcdefghij", 24.0), ["abcd", "efgh", "ij"]);
+    t.eqStrArr("wrap_newline", p.wrap("a\n\nb", 100.0), ["a", "", "b"]);
+    t.eqStrArr("wrap_spaces", p.wrap("  a   b  ", 100.0), ["a b"]);
+    t.eqStrArr("wrap_utf8_cut", p.wrap("ééééé", 18.0), ["ééé", "éé"]);
+
+    t.section("structure, read back");
+    let doc = sample(1798416000);
+    let b = doc.bytes();
+    t.eq("no_error", doc.error(), "");
+    t.eq("structure", structure(b), "");
+    let c0 = content(b, 0);
+    t.contains("text_op", c0, "BT /F1 18 Tf 56 761.89 Td (INVOICE) Tj ET");
+    t.contains("right_aligned", c0, "/F0 10 Tf 477.29 761.89 Td (KES 1,160.00) Tj ET");
+    t.contains("fill_colour", c0, "0 0.404 0.627 rg 56 721.89 483 20 re f");
+    t.contains("line", c0, "0 0 0 RG 0.5 w 56 711.89 m 539 711.89 l S");
+    t.contains("escapes", content(b, 1), "(second \\(page\\) \\\\ here) Tj");
+    let s = as_text(b);
+    t.contains("fonts_used_only", s, "/Font << /F0 4 0 R /F1 5 0 R /F4 6 0 R >>");
+    t.contains("info", s, "/Producer (vyto/doc/pdf) /CreationDate (D:20261228000000Z) /Title (Sample)");
+    t.ok("deflated", s.index_of("/FlateDecode") > 0);
+    t.ok("same_bytes_twice", as_text(sample(1798416000).bytes()) == s);
+    t.ok("date_changes_bytes", as_text(sample(1798416001).bytes()) != s);
+
+    let u = sample(1798416000);
+    u.compress = false;
+    let ub = u.bytes();
+    t.eq("structure_uncompressed", structure(ub), "");
+    t.ok("uncompressed_plain", as_text(ub).index_of("/FlateDecode") < 0);
+    t.eq("same_drawing_either_way", content(ub, 0), c0);
+
+    t.section("non-ASCII text and titles");
+    let n = new Pdf();
+    n.title = "Café — 中";
+    n.created = 0;
+    let np = n.a4();
+    np.text(10.0, 10.0, "é€—");
+    let nb = n.bytes();
+    t.eq("structure_nonascii", structure(nb), "");
+    t.contains("octal_escapes", content(nb, 0), "(\\351\\200\\227) Tj");
+    t.contains("utf16_title", as_text(nb), "/Title <FEFF00430061006600E9002020140020" + "4E2D>");
+
+    t.section("pictures");
+    let pd = new Pdf();
+    pd.created = 0;
+    let pp = pd.a4();
+    let opaque: i32[] = [];
+    for (let i in 0..4) { opaque.push(0xFF102030 as i32); }
+    let clear: i32[] = [];
+    for (let i in 0..4) { clear.push(0x40102030 as i32); }
+    let a = pd.image(2, 2, opaque);
+    let m = pd.image(2, 2, clear);
+    t.eqInt("image_ids", a * 10 + m, 1);
+    pp.image(a, 10.0, 10.0, 20.0, 20.0);
+    pp.image(m, 40.0, 10.0, 20.0, 20.0);
+    let pb = pd.bytes();
+    t.eq("structure_images", structure(pb), "");
+    let ps = as_text(pb);
+    t.ok("opaque_no_mask", ps.index_of("/Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length") > 0);
+    t.ok("alpha_mask", ps.index_of("/SMask") > 0 && ps.index_of("/DeviceGray") > 0);
+    t.contains("image_drawn", content(pb, 0), "q 20 0 0 20 10 811.89 cm /Im0 Do Q");
+    t.contains("xobjects_listed", ps, "/XObject << /Im0 ");
+    t.eqInt("image_wrong_count", new Pdf().image(3, 3, opaque), -1);
+    let big = new Pdf();
+    t.eqInt("image_too_wide", big.image(9000, 1, opaque), -1);
+    t.ok("image_refusal_said", big.error() != "");
+
+    t.section("refusals");
+    let e = new Pdf();
+    t.ok("no_pages_null", e.bytes() == null);
+    t.contains("no_pages_why", e.error(), "no pages");
+    let many = new Pdf();
+    for (let i in 0..MAX_PAGES) { let _ = many.a4(); }
+    t.eq("max_pages_ok", many.error(), "");
+    let _ = many.a4();
+    t.contains("over_max_pages", many.error(), "pages");
+    t.ok("over_max_pages_null", many.bytes() == null);
+    t.eqInt("pages_kept", many.pages.len, MAX_PAGES);
+    let huge = new Pdf();
+    huge.limit_bytes(100000);
+    huge.limit_bytes(MAX_BYTES + 1);          // cannot go back up
+    let hp = huge.a4();
+    let kb = "x".repeat(1000);
+    for (let i in 0..90) { hp.text(0.0, 0.0, kb); }
+    t.eq("under_limit", huge.error(), "");
+    for (let i in 0..15) { hp.text(0.0, 0.0, kb); }
+    t.contains("over_limit", huge.error(), "over 100000 bytes");
+    t.ok("over_limit_null", huge.bytes() == null);
+    t.ok("drawing_stopped", hp.out.len() <= 100000);
+    let pic = new Pdf();
+    pic.limit_bytes(10);
+    let px: i32[] = [];
+    for (let i in 0..64) { px.push((i * 2654435761) as i32); }
+    t.eqInt("picture_over_limit", pic.image(8, 8, px), -1);
+    t.contains("picture_over_limit_why", pic.error(), "bytes");
+    let bad = new Pdf();
+    let _ = bad.page(0.0, 100.0);
+    t.contains("page_size_refused", bad.error(), "points");
+
+    exitWith(t.done());
+}

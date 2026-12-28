@@ -31,7 +31,8 @@ two, and every reader accepts byte mode.
 Leave a **4-module light border** when you draw it; readers need the quiet zone.
 
 Drawing is the caller's job on purpose: a Painter fills rects, a thermal
-printer wants a 1-bit raster, a PDF wants a path.
+printer wants a 1-bit raster, a PDF wants a path. `vyto/doc/pdf`'s
+`page.qr(q, x, y, module)` draws one into a PDF as filled rectangles.
 
 ## Tests
 

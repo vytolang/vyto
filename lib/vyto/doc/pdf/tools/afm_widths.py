@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Generate lib/vyto/doc/pdf/metrics.vt from Adobe's Core 14 AFM files.
+
+    python3 -I lib/vyto/doc/pdf/tools/afm_widths.py AFM_DIR > lib/vyto/doc/pdf/metrics.vt
+
+AFM_DIR holds Helvetica.afm, Helvetica-Bold.afm, Helvetica-Oblique.afm,
+Helvetica-BoldOblique.afm and Courier.afm, from Adobe's Core14_AFMs package
+(a copy is in Apache PDFBox, pdfbox/src/main/resources/org/apache/pdfbox/
+resources/afm/). Fetch them into an empty directory of their own.
+
+The output is one width per WinAnsiEncoding code 32..255, in 1/1000 em, looked
+up by glyph name, so it does not depend on the AFM's own (Standard) encoding.
+A code WinAnsi leaves undefined gets -1: the writer prints `?` for it.
+
+The obliques must have the same widths as their uprights and Courier must be
+600 throughout; the script stops if either stops being true, since metrics.vt
+keeps one table per weight on that basis.
+"""
+import os
+import sys
+
+# WinAnsiEncoding, PDF 32000-1 Annex D.2, codes 32..255. None = undefined.
+ASCII = ("space exclam quotedbl numbersign dollar percent ampersand quotesingle "
+         "parenleft parenright asterisk plus comma hyphen period slash zero one "
+         "two three four five six seven eight nine colon semicolon less equal "
+         "greater question at A B C D E F G H I J K L M N O P Q R S T U V W X Y Z "
+         "bracketleft backslash bracketright asciicircum underscore grave a b c d "
+         "e f g h i j k l m n o p q r s t u v w x y z braceleft bar braceright "
+         "asciitilde").split()
+HIGH = ("Euro - quotesinglbase florin quotedblbase ellipsis dagger daggerdbl "
+        "circumflex perthousand Scaron guilsinglleft OE - Zcaron - "
+        "- quoteleft quoteright quotedblleft quotedblright bullet endash emdash "
+        "tilde trademark scaron guilsinglright oe - zcaron Ydieresis "
+        "space exclamdown cent sterling currency yen brokenbar section dieresis "
+        "copyright ordfeminine guillemotleft logicalnot hyphen registered macron "
+        "degree plusminus twosuperior threesuperior acute mu paragraph "
+        "periodcentered cedilla onesuperior ordmasculine guillemotright onequarter "
+        "onehalf threequarters questiondown "
+        "Agrave Aacute Acircumflex Atilde Adieresis Aring AE Ccedilla Egrave Eacute "
+        "Ecircumflex Edieresis Igrave Iacute Icircumflex Idieresis "
+        "Eth Ntilde Ograve Oacute Ocircumflex Otilde Odieresis multiply Oslash "
+        "Ugrave Uacute Ucircumflex Udieresis Yacute Thorn germandbls "
+        "agrave aacute acircumflex atilde adieresis aring ae ccedilla egrave eacute "
+        "ecircumflex edieresis igrave iacute icircumflex idieresis "
+        "eth ntilde ograve oacute ocircumflex otilde odieresis divide oslash "
+        "ugrave uacute ucircumflex udieresis yacute thorn ydieresis").split()
+assert len(ASCII) == 95 and len(HIGH) == 128, (len(ASCII), len(HIGH))
+NAMES = ASCII + [None] + [None if n == "-" else n for n in HIGH]   # 127 undefined
+assert len(NAMES) == 224
+
+
+def read_afm(path):
+    widths, info = {}, {}
+    with open(path, encoding="latin-1") as f:
+        for raw in f:
+            line = raw.strip()
+            if line.startswith("C "):
+                parts = {}
+                for item in line.split(";"):
+                    kv = item.strip().split(None, 1)
+                    if len(kv) == 2:
+                        parts[kv[0]] = kv[1]
+                widths[parts["N"]] = int(parts["WX"])
+            else:
+                kv = line.split(None, 1)
+                if len(kv) == 2 and kv[0] in ("FontName", "Notice", "Ascender",
+                                              "Descender", "CapHeight", "XHeight"):
+                    info[kv[0]] = kv[1]
+    return widths, info
+
+
+def table(widths):
+    out = []
+    for n in NAMES:
+        out.append(-1 if n is None else widths[n])
+    return out
+
+
+def emit_table(name, ws):
+    rows = []
+    for i in range(0, 224, 16):
+        rows.append("        " + ", ".join(str(w) for w in ws[i:i + 16]) + ",")
+    rows[-1] = rows[-1].rstrip(",")
+    return (f"export fn {name}(): int[] {{\n    return [\n" + "\n".join(rows)
+            + "\n    ];\n}\n")
+
+
+def main():
+    d = sys.argv[1]
+    fonts = {}
+    for name in ("Helvetica", "Helvetica-Bold", "Helvetica-Oblique",
+                 "Helvetica-BoldOblique", "Courier"):
+        fonts[name] = read_afm(os.path.join(d, name + ".afm"))
+    reg, bold = table(fonts["Helvetica"][0]), table(fonts["Helvetica-Bold"][0])
+    if table(fonts["Helvetica-Oblique"][0]) != reg:
+        sys.exit("Helvetica-Oblique widths differ from Helvetica")
+    if table(fonts["Helvetica-BoldOblique"][0]) != bold:
+        sys.exit("Helvetica-BoldOblique widths differ from Helvetica-Bold")
+    if set(w for w in table(fonts["Courier"][0]) if w != -1) != {600}:
+        sys.exit("Courier is not 600 throughout")
+    hi, hb = fonts["Helvetica"][1], fonts["Helvetica-Bold"][1]
+
+    print(f"""// vyto/doc/pdf/metrics — glyph widths of the standard PDF fonts.
+//
+// GENERATED by tools/afm_widths.py from Adobe's Core 14 AFM files; do not
+// edit by hand. MODIFIED from those files: only the advance widths (WX) of the
+// glyphs WinAnsiEncoding names are kept, reordered by WinAnsi code 32..255,
+// with -1 where WinAnsi defines no glyph. Nothing else of the AFM files is
+// distributed here.
+//
+// {fonts["Helvetica"][1]["Notice"]}
+// {fonts["Helvetica-Bold"][1]["Notice"]}
+//
+// Adobe's notice for the Core 14 AFM files:
+//
+//   This file and the 14 PostScript(R) AFM files it accompanies may be used,
+//   copied, and distributed for any purpose and without charge, with or
+//   without modification, provided that all copyright notices are retained;
+//   that the AFM files are not distributed without this file; that all
+//   modifications to this file or any of the AFM files are prominently noted
+//   in the modified file(s); and that this paragraph is not modified. Adobe
+//   Systems has no responsibility or obligation to support the use of the AFM
+//   files.
+//
+// The obliques share their upright's widths (the generator checks it), and
+// Courier is 600 for every glyph, so there are two tables.
+
+// Vertical metrics, 1/1000 em.
+export const HELVETICA_ASCENT: int = {hi["Ascender"]};
+export const HELVETICA_DESCENT: int = {hi["Descender"]};
+export const HELVETICA_CAP_HEIGHT: int = {hi["CapHeight"]};
+export const HELVETICA_BOLD_CAP_HEIGHT: int = {hb["CapHeight"]};
+export const COURIER_WIDTH: int = 600;
+""")
+    print("// WinAnsi codes 32..255 -> width; index = code - 32.")
+    print(emit_table("helvetica_widths", reg))
+    print(emit_table("helvetica_bold_widths", bold), end="")
+
+
+main()
