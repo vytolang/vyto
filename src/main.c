@@ -52,6 +52,17 @@ static bool file_exists(const char *path) {
     return stat(path, &st) == 0;
 }
 
+/* A cached object fit to link: a regular file with something in it. An empty
+   one is what a hard reboot can leave behind: the rename reached the disk and
+   the object's data did not (nothing is fsync'd before the rename, and ext4
+   writes data late). Linking it fails far from the cause ("undefined
+   reference to `main'") on every build of that input until someone deletes
+   the file, so it counts as a miss: compiled again and renamed over. */
+static bool obj_usable(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
 static bool dir_exists(const char *path) {
     struct stat st;
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
@@ -418,7 +429,7 @@ static const char *cached_object(const char *csrc, uint64_t inputs, const char *
     const char *shard = arena_printf(&g_arena, "%s/%02x", root, (unsigned)(h >> 56) & 0xff);
     mkdir(shard, 0755);
     const char *obj = arena_printf(&g_arena, "%s/%016llx.o", shard, (unsigned long long)h);
-    if (file_exists(obj)) { obj_cache_touch(obj); return obj; }
+    if (obj_usable(obj)) { obj_cache_touch(obj); return obj; }
 
     const char *tmp = arena_printf(&g_arena, "%s/%016llx.o.tmp.%d", shard,
                                    (unsigned long long)h, (int)getpid());
@@ -714,7 +725,7 @@ static const char *cached_object_queued(const char *csrc, uint64_t inputs, const
     const char *shard = arena_printf(&g_arena, "%s/%02x", root, (unsigned)(h >> 56) & 0xff);
     mkdir(shard, 0755);
     const char *obj = arena_printf(&g_arena, "%s/%016llx.o", shard, (unsigned long long)h);
-    if (file_exists(obj)) { obj_cache_touch(obj); return obj; }
+    if (obj_usable(obj)) { obj_cache_touch(obj); return obj; }
     const char *side = arena_printf(&g_arena, "%s/%016llx.txt", shard, (unsigned long long)h);
     cjob_add(cmd_head, csrc, obj, side, what);
     if (compiled) *compiled = true;
@@ -2343,7 +2354,7 @@ int main(int argc, char **argv) {
                                         (unsigned long long)k.a, (unsigned long long)k.b);
         const char *obj = arena_printf(&g_arena, "%s.o", base);
         mobj[i] = obj;
-        if (file_exists(obj)) {
+        if (obj_usable(obj)) {
             obj_cache_touch(obj);
             continue;
         }

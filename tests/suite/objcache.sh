@@ -147,4 +147,34 @@ case "$pz_dbg" in
 esac
 rm -rf "$pz_dir"
 
+# --- an empty cached object is a miss, not a link failure ---
+#
+# Nothing is fsync'd before an object is renamed into the cache, so a hard
+# reboot can leave an object empty under its real key (seen 2026-12-28: every
+# build of that entry then failed with "undefined reference to `main'" until
+# the file was deleted by hand). Every object of a build is emptied, as a
+# crash would leave them; the next build must compile them again and run.
+# Fault-injected (obj_usable back to file_exists: "link failed") to confirm it fails.
+eo_dir=tests/tmp/emptyobj
+rm -rf "$eo_dir"; mkdir -p "$eo_dir"
+printf 'export fn twice(x: int): int { return x * 2; }\n' > "$eo_dir/helper.vt"
+printf 'import { twice } from "helper";\nfn main() { print("twice=" + str(twice(21))); }\n' > "$eo_dir/main.vt"
+# Each build links a new exe: `vytoc run` with nothing changed reuses the one
+# it linked and never reads the objects (a first version of this test passed
+# against the unfixed compiler that way).
+VYTO_OBJ_CACHE="$eo_dir/obj" ./vytoc build "$eo_dir/main.vt" -o "$eo_dir/a1" > /dev/null 2>&1
+eo1=$("$eo_dir/a1" 2>&1)
+eo_n=$(find "$eo_dir/obj" -name '*.o' | wc -l)
+find "$eo_dir/obj" -name '*.o' -exec sh -c ': > "$1"' _ {} \;
+eo_log=$(VYTO_OBJ_CACHE="$eo_dir/obj" ./vytoc build "$eo_dir/main.vt" -o "$eo_dir/a2" 2>&1)
+eo2=$("$eo_dir/a2" 2>&1)
+eo_empty=$(find "$eo_dir/obj" -name '*.o' -size 0 | wc -l)
+if [ "$eo1" = "twice=42" ] && [ "$eo2" = "twice=42" ] && [ "$eo_n" -ge 2 ] && [ "$eo_empty" -eq 0 ]; then
+    echo "PASS empty_object_recompiled"
+else
+    echo "FAIL empty_object_recompiled (first: $eo1; after emptying $eo_n objects: $(printf '%s' "$eo_log" | tail -1); still empty: $eo_empty)"
+    fail=1
+fi
+rm -rf "$eo_dir"
+
 exit $fail
