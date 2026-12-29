@@ -45,12 +45,14 @@ extern "C" {
     fn http_perform(method: cstring, url: cstring, header_lines: cstring,
                     body: cstring, body_len: i64, timeout_ms: i64): rawptr;
     fn http_perform_x(method: cstring, url: cstring, header_lines: cstring,
-                      body: cstring, body_len: i64, timeout_ms: i64, flags: i64): rawptr;
+                      body: cstring, body_len: i64, timeout_ms: i64, flags: i64,
+                      max_body: i64): rawptr;
     fn http_status(h: rawptr): i64;
     fn http_errcode(h: rawptr): i64;
     fn http_errtext(h: rawptr): cstring;
     fn http_sent(h: rawptr): i64;
     fn http_blocked(h: rawptr): i64;
+    fn http_truncated(h: rawptr): i64;
     fn http_host_public(host: cstring): i64;
     fn http_body_data(h: rawptr): cstring;
     fn http_body_len(h: rawptr): i64;
@@ -65,7 +67,8 @@ extern "C" {
     fn http_multi_add(h: rawptr, method: cstring, url: cstring, header_lines: cstring,
                       body: cstring, body_len: i64, timeout_ms: i64): rawptr;
     fn http_multi_add_x(h: rawptr, method: cstring, url: cstring, header_lines: cstring,
-                        body: cstring, body_len: i64, timeout_ms: i64, flags: i64): rawptr;
+                        body: cstring, body_len: i64, timeout_ms: i64, flags: i64,
+                        max_body: i64): rawptr;
     fn http_multi_perform(h: rawptr, timeout_ms: i32): i32;
     fn http_multi_next_done(h: rawptr): rawptr;
     fn http_multi_free(h: rawptr);
@@ -111,6 +114,10 @@ export class Response {
     // True when publicOnly() refused the address the request was to connect
     // to: errorCode() is then 7 (could not connect) and nothing was sent.
     fn blocked(): bool { return http_blocked(this.h) != (0 as i64); }
+    // True when the body reached Request.maxResponseBytes: what text() and
+    // bytes() hold is its first that many bytes, and the rest was never read.
+    // status() is the server's, as for a whole body.
+    fn truncated(): bool { return http_truncated(this.h) != (0 as i64); }
 
     // Body as text (NUL bytes truncate — use bytes() for binary).
     fn text(): string { return str(http_body_data(this.h)); }
@@ -167,6 +174,7 @@ export class Request {
     queried: bool;     // has the URL already gained a '?'
     once: bool;        // atMostOnce: a new connection, never reused
     public_only: bool; // publicOnly: connect to public addresses only
+    max_body: int;     // maxResponseBytes: keep at most this much of the answer; 0 = all
 
     fn init(method: string, url: string) {
         this.method = method;
@@ -178,6 +186,7 @@ export class Request {
         this.queried = url.index_of("?") >= 0;
         this.once = false;
         this.public_only = false;
+        this.max_body = 0;
     }
 
     fn header(k: string, v: string): Request {
@@ -226,6 +235,13 @@ export class Request {
     // connection is new and not kept. See also host_is_public.
     fn publicOnly(): Request { this.public_only = true; return this; }
 
+    // Keep at most `n` bytes of the response body, and stop the transfer when
+    // they have arrived. For an answer from a server someone outside chose,
+    // such as a webhook receiver, which could otherwise stream gigabytes into
+    // this process until the timeout. The status and headers are kept;
+    // Response.truncated() says the body was cut. 0 (the default) keeps all.
+    fn maxResponseBytes(n: int): Request { this.max_body = n; return this; }
+
     fn flags(): i64 {
         let f = 0;
         if (this.once) { f = f + 1; }
@@ -237,7 +253,8 @@ export class Request {
         let blen = 0;
         if (this.hasBody) { blen = this.payload.len; }
         let h = http_perform_x(this.method.cstr(), this.url.cstr(), this.hdrs.cstr(),
-                               this.payload.cstr(), blen as i64, this.timeout as i64, this.flags());
+                               this.payload.cstr(), blen as i64, this.timeout as i64, this.flags(),
+                               this.max_body as i64);
         return new Response(h);
     }
 
@@ -323,7 +340,8 @@ export class HttpPool {
         let blen = 0;
         if (req.hasBody) { blen = req.payload.len; }
         let handle = http_multi_add_x(this.h, req.method.cstr(), req.url.cstr(), req.hdrs.cstr(),
-                                      req.payload.cstr(), blen as i64, req.timeout as i64, req.flags());
+                                      req.payload.cstr(), blen as i64, req.timeout as i64, req.flags(),
+                                      req.max_body as i64);
         if (handle == null) { return -1; }   // out of memory; nothing queued
         let id = this.next_id;
         this.next_id += 1;

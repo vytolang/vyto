@@ -29,6 +29,8 @@ typedef struct {
     int err;                /* CURLcode of the transfer; 0 = it completed */
     int sent;               /* SENT_NONE / SENT_SOME / SENT_ALL, below */
     int blocked;            /* Request.publicOnly refused the address it was to connect to */
+    int64_t max_body;       /* Request.maxResponseBytes: keep at most this much body; 0 = no cap */
+    int truncated;          /* the cap was reached and the transfer stopped there */
 } HttpResp;
 
 /* How much of the request reached the socket before the transfer ended. A
@@ -63,10 +65,22 @@ static int grow(char **buf, size_t *len, size_t *cap, const char *p, size_t n) {
     return 1;
 }
 
+/* With a cap (Request.maxResponseBytes), the body is kept up to it and the
+   transfer stops there: returning short of `n` ends it with
+   CURLE_WRITE_ERROR, which record_outcome reads back as a completed transfer
+   with its status, marked truncated. Stopping rather than reading on and
+   discarding: a receiver that streams forever would otherwise hold the
+   caller until its timeout. */
 static size_t body_cb(void *ptr, size_t sz, size_t nm, void *ud) {
     HttpResp *r = (HttpResp *)ud;
     size_t n = sz * nm;
-    return grow(&r->body, &r->blen, &r->bcap, (const char *)ptr, n) ? n : 0;
+    size_t keep = n;
+    if (r->max_body > 0 && (int64_t)(r->blen + n) > r->max_body) {
+        keep = (size_t)(r->max_body - (int64_t)r->blen);
+        r->truncated = 1;
+    }
+    if (keep > 0 && !grow(&r->body, &r->blen, &r->bcap, (const char *)ptr, keep)) return 0;
+    return r->truncated ? 0 : n;
 }
 static size_t hdr_cb(void *ptr, size_t sz, size_t nm, void *ud) {
     HttpResp *r = (HttpResp *)ud;
@@ -334,6 +348,7 @@ static void configure_easy(CURL *curl, const char *method, const char *url,
    own. Nothing written means the request never left: no connection, or one
    that failed before the first byte. */
 static void record_outcome(CURL *curl, CURLcode res, HttpResp *r) {
+    if (res == CURLE_WRITE_ERROR && r->truncated) res = CURLE_OK;  /* stopped at the cap */
     r->err = (int)res;
     if (res == CURLE_OK)
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &r->status);
@@ -355,13 +370,15 @@ static void record_outcome(CURL *curl, CURLcode res, HttpResp *r) {
 /* http_perform with flags (HTTP_AT_MOST_ONCE). The old entry points keep
    their signatures for callers that bind them directly. */
 HttpResp *http_perform_x(const char *method, const char *url, const char *header_lines,
-                         const char *body, int64_t body_len, int64_t timeout_ms, int64_t flags) {
+                         const char *body, int64_t body_len, int64_t timeout_ms, int64_t flags,
+                         int64_t max_body) {
     ensure_global_init();
 
     CURL *curl = curl_easy_init();
     if (!curl) return NULL;
     HttpResp *r = (HttpResp *)calloc(1, sizeof *r);
     if (!r) { curl_easy_cleanup(curl); return NULL; }
+    r->max_body = max_body;
 
     configure_easy(curl, method, url, header_lines, body, body_len, timeout_ms, flags, r);
 
@@ -374,7 +391,7 @@ HttpResp *http_perform_x(const char *method, const char *url, const char *header
 
 HttpResp *http_perform(const char *method, const char *url, const char *header_lines,
                        const char *body, int64_t body_len, int64_t timeout_ms) {
-    return http_perform_x(method, url, header_lines, body, body_len, timeout_ms, 0);
+    return http_perform_x(method, url, header_lines, body, body_len, timeout_ms, 0, 0);
 }
 
 int64_t http_status(HttpResp *r) { return r ? r->status : 0; }
@@ -389,6 +406,8 @@ int64_t http_sent(HttpResp *r) { return r ? (int64_t)r->sent : SENT_NONE; }
 /* 1 when Request.publicOnly refused the address (the transfer then failed
    with CURLE_COULDNT_CONNECT, nothing sent). */
 int64_t http_blocked(HttpResp *r) { return r ? (int64_t)r->blocked : 0; }
+/* 1 when the body was cut at Request.maxResponseBytes. */
+int64_t http_truncated(HttpResp *r) { return r ? (int64_t)r->truncated : 0; }
 const char *http_body_data(HttpResp *r) { return (r && r->body) ? r->body : ""; }
 int64_t http_body_len(HttpResp *r) { return r ? (int64_t)r->blen : 0; }
 const char *http_headers(HttpResp *r) { return (r && r->hdr) ? r->hdr : ""; }
@@ -540,12 +559,14 @@ static void multi_untrack(HttpMulti *hm, CURL *curl) {
    Owned by Vyto: freed by http_free once the transfer is popped. */
 HttpResp *http_multi_add_x(HttpMulti *hm, const char *method, const char *url,
                            const char *header_lines, const char *body,
-                           int64_t body_len, int64_t timeout_ms, int64_t flags) {
+                           int64_t body_len, int64_t timeout_ms, int64_t flags,
+                           int64_t max_body) {
     if (!hm) return NULL;
     CURL *curl = curl_easy_init();
     if (!curl) return NULL;
     HttpResp *r = (HttpResp *)calloc(1, sizeof *r);
     if (!r) { curl_easy_cleanup(curl); return NULL; }
+    r->max_body = max_body;
     configure_easy(curl, method, url, header_lines, body, body_len, timeout_ms, flags, r);
     curl_easy_setopt(curl, CURLOPT_PRIVATE, r);
     curl_multi_add_handle(hm->m, curl);
@@ -556,7 +577,7 @@ HttpResp *http_multi_add_x(HttpMulti *hm, const char *method, const char *url,
 HttpResp *http_multi_add(HttpMulti *hm, const char *method, const char *url,
                          const char *header_lines, const char *body,
                          int64_t body_len, int64_t timeout_ms) {
-    return http_multi_add_x(hm, method, url, header_lines, body, body_len, timeout_ms, 0);
+    return http_multi_add_x(hm, method, url, header_lines, body, body_len, timeout_ms, 0, 0);
 }
 
 /* Pump all queued transfers, blocking up to timeout_ms for activity. Returns

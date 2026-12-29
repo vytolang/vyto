@@ -45,6 +45,15 @@ hits = 0
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         global hits
+        if self.path == "/big":            # 10 MB, with a length
+            body = b"x" * (10 * 1024 * 1024)
+            self.send_response(201); self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body); return
+        if self.path == "/endless":        # never ends: no length, closed only by the client
+            self.send_response(200); self.end_headers()
+            try:
+                while True: self.wfile.write(b"y" * 65536)
+            except Exception: return
         if self.path == "/hits":
             body = str(hits).encode()
         else:
@@ -72,5 +81,20 @@ ck http_public_name_checked_after_lookup "$(yes 'printf "%s" "$out" | grep -q "^
 out=$("$bin" pool "$U/x")
 ck http_public_only_in_pool "$(yes '[ "$out" = "pool blocked=true error=7" ]')" "$out"
 ck http_public_pool_never_arrived "$(yes '[ "$(hits)" = 2 ]')" "$(hits) requests arrived"
+
+# Request.maxResponseBytes: the body is cut at the cap, the transfer stops
+# there (an endless answer returns at once, not at the 10 s timeout), and the
+# status is the server's.
+out=$("$bin" cap "$U/big" 65536)
+ck http_cap_big "$(yes 'printf "%s" "$out" | grep -q "^cap status=201 error=0 len=65536 truncated=true fast=true$"')" "$out"
+ck http_cap_big_pool "$(yes 'printf "%s" "$out" | grep -q "^poolcap status=201 len=65536 truncated=true$"')" "$out"
+out=$("$bin" cap "$U/endless" 100000)
+ck http_cap_endless_stops "$(yes 'printf "%s" "$out" | grep -q "^cap status=200 error=0 len=100000 truncated=true fast=true$"')" "$out"
+out=$("$bin" cap "$U/x" 5)
+ck http_cap_exact_fit "$(yes 'printf "%s" "$out" | grep -q "^cap status=200 error=0 len=5 truncated=false"')" "$out"
+out=$("$bin" cap "$U/x" 4)
+ck http_cap_one_short "$(yes 'printf "%s" "$out" | grep -q "^cap status=200 error=0 len=4 truncated=true"')" "$out"
+out=$("$bin" cap "$U/big" 0)
+ck http_cap_zero_keeps_all "$(yes 'printf "%s" "$out" | grep -q "^cap status=201 error=0 len=10485760 truncated=false"')" "$out"
 
 exit $fail
