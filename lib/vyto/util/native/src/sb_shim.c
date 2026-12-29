@@ -127,9 +127,46 @@ void sb_clear(void *h) {
     b->buf[0] = 0;
 }
 
+/* Drop the first n bytes, keeping the capacity. memmove: the ranges overlap. */
+void sb_drop_front(void *h, int64_t n) {
+    if (!h || n <= 0) return;
+    StrBuf *b = (StrBuf *)h;
+    if (n >= (int64_t)b->len) { b->len = 0; b->buf[0] = 0; return; }
+    memmove(b->buf, b->buf + n, b->len - n);
+    b->len -= n;
+    b->buf[b->len] = 0;
+}
+
 void sb_free(void *h) {
     if (!h) return;
     StrBuf *b = (StrBuf *)h;
     free(b->buf);
     free(b);
+}
+
+/* 1 when b[lo, hi) is well-formed UTF-8, else 0. RFC 3629: no overlong forms,
+   no surrogates (U+D800..U+DFFF), nothing past U+10FFFF, no truncated
+   sequence at the end. ASCII runs take the first branch and nothing else. */
+int32_t vt_utf8_valid(const char *s, int64_t lo, int64_t hi) {
+    const unsigned char *b = (const unsigned char *)s;
+    int64_t i = lo;
+    while (i < hi) {
+        unsigned c = b[i];
+        if (c < 0x80) { i++; continue; }
+        int n;
+        uint32_t cp, min;
+        if (c >= 0xC2 && c <= 0xDF)      { n = 1; cp = c & 0x1F; min = 0x80; }
+        else if (c >= 0xE0 && c <= 0xEF) { n = 2; cp = c & 0x0F; min = 0x800; }
+        else if (c >= 0xF0 && c <= 0xF4) { n = 3; cp = c & 0x07; min = 0x10000; }
+        else return 0;
+        if (i + n >= hi) return 0;
+        for (int k = 1; k <= n; k++) {
+            unsigned d = b[i + k];
+            if ((d & 0xC0) != 0x80) return 0;
+            cp = (cp << 6) | (d & 0x3F);
+        }
+        if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+        i += n + 1;
+    }
+    return 1;
 }

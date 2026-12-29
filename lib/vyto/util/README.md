@@ -37,7 +37,7 @@ uuid4()                                   // "5f2b0c18-6a3e-4d71-9c2a-1e7f3b8d4a
 
 | Module | What it gives you |
 |--------|-------------------|
-| `vyto/util/text` ⚙ | `StringBuilder` (O(n) building) and small string helpers |
+| `vyto/util/text` ⚙ | `StringBuilder` (O(n) building), `utf8_valid` (RFC 3629, strict) and small string helpers |
 | `vyto/util/fmt` ⚙ | printf-style formatting: `fmt`, `fixed`, `hex`, `commas` |
 | `vyto/util/sort` · `vyto/util/array` | `sort_by`, `binary_search` · array constructors |
 | `vyto/util/time` ⚙ · `vyto/util/date` ⚙ | monotonic and wall clocks, `Timer` · calendar dates |

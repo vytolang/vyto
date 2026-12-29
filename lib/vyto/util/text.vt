@@ -24,7 +24,9 @@ extern "C" {
     fn sb_len(h: rawptr): i64;
     fn sb_cstr(h: rawptr): cstring;
     fn sb_clear(h: rawptr);
+    fn sb_drop_front(h: rawptr, n: i64);
     fn sb_free(h: rawptr);
+    fn vt_utf8_valid(s: cstring, lo: i64, hi: i64): i32;
 }
 
 export class StringBuilder {
@@ -82,6 +84,18 @@ export class StringBuilder {
         return this;
     }
 
+    // Append the byte range [lo, hi) of a byte array: one memcpy, no string in
+    // between. Clamped like appendSlice.
+    fn appendBytes(b: byte[], lo: int, hi: int): StringBuilder {
+        let a = lo;
+        let z = hi;
+        if (a < 0) { a = 0; }
+        if (z > b.len) { z = b.len; }
+        if (z <= a) { return this; }
+        sb_append_slice(this.h, b as cstring, a as i64, z as i64);
+        return this;
+    }
+
     fn appendInt(v: int): StringBuilder { sb_append_i64(this.h, v as i64); return this; }
     fn appendFloat(v: float): StringBuilder { sb_append_f64(this.h, v); return this; }
     fn appendByte(b: int): StringBuilder { sb_append_byte(this.h, b as i32); return this; }
@@ -90,6 +104,10 @@ export class StringBuilder {
     fn len(): int { return sb_len(this.h) as int; }
     // Reset to empty, keeping the allocated capacity for reuse.
     fn clear() { sb_clear(this.h); }
+
+    // Drop the first n bytes, keeping the capacity: for a builder used as a
+    // queue that is written out from the front.
+    fn dropFront(n: int) { sb_drop_front(this.h, n as i64); }
     // Materialize the accumulated bytes as a string (NUL-truncated — see header).
     fn toString(): string { return str(sb_cstr(this.h)); }
     // Borrowed view of the internal buffer (valid until the next append/clear).
@@ -224,4 +242,22 @@ export fn index_of_from(s: string, sub: string, at: int): int {
     let rel = s.slice(start, s.len).index_of(sub);
     if (rel < 0) { return -1; }
     return start + rel;
+}
+
+// Whether b[lo, hi) is well-formed UTF-8 (RFC 3629): no overlong forms, no
+// surrogates, nothing past U+10FFFF, no sequence cut off at the end. An empty
+// range is valid. Bounds are clamped like StringBuilder.appendSlice.
+export fn utf8_valid(b: byte[], lo: int, hi: int): bool {
+    let a = lo;
+    let z = hi;
+    if (a < 0) { a = 0; }
+    if (z > b.len) { z = b.len; }
+    if (z <= a) { return true; }
+    return vt_utf8_valid(b as cstring, a as i64, z as i64) as int == 1;
+}
+
+// The same for a string, which is bytes.
+export fn utf8_valid_str(s: string): bool {
+    if (s.len == 0) { return true; }
+    return vt_utf8_valid(s.cstr(), 0 as i64, s.len as i64) as int == 1;
 }
