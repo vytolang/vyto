@@ -76,7 +76,8 @@ args is_release byte_comp cthunk`.
 | TCP/UDP sockets | `vyto/net/socket` | |
 | io_uring (Linux) | `vyto/net/uring` | `new Ring(entries, cq:, files:)`, `provideBuffers`, `accept/recv/send/closeSlot` with a 64-bit tag, `wait` + `reap`. For a hand-rolled server loop; `vyto/net/server` is the ordinary choice |
 | Network adapters: kind, IPv4, subnet | `vyto/net/ifaces` | `netIfaces()`; a snapshot, every platform |
-| WebSocket client | `vyto/net/websocket` | |
+| WebSocket client | `vyto/net/websocket` | `ws_connect(url)` / `ws_connect_with(url, protocols)` → `WebSocket` or null; `.sendText`, `.recv()` (blocking; answers pings), `.close(code)`. `wss://` is `vyto/net/websocket/wss` (`wss_connect`, links libssl) |
+| WebSocket server | `vyto/net/websocket/server` | `new WebSocketServer(handler)` (a `WsHandler` with `on_open/on_text/on_binary/on_close`), then `hub.accept(req, res)` in a `vyto/net/server` route. Thousands per worker in the server's own loop; `broadcastText`, `WsLimits`. Same-origin by default (`withOrigins`, `allowAnyOrigin`); a handler pointing back at the hub needs `weak` |
 | Interfaces, Wi-Fi, raw frames | `vyto/net/link`, `/wifi`, `/raw` | Linux |
 
 ## UI and media

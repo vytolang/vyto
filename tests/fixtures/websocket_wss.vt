@@ -1,0 +1,39 @@
+// vyto/net/websocket/wss against the hub of websocket_hub.vt behind the TLS
+// terminator websocket_tls_proxy.py, for tests/suite/websocket.sh:
+//
+//     websocket_wss PORT CA_PEM
+//
+// The proxy's certificate names "localhost" and is signed by CA_PEM, which no
+// system trust store holds.
+import { wss_connect, wss_connect_with } from "vyto/net/websocket/wss";
+import { tls_client } from "vyto/crypto/openssl";
+import { exit } from "vyto/os";
+
+fn main() {
+    let a = args();
+    if (a.len != 2) { print("usage: websocket_wss PORT CA_PEM"); exit(2); }
+    let url = "wss://localhost:" + a[0] + "/ws";
+
+    // The default context trusts the system store only.
+    print("untrusted refused " + str(wss_connect(url) == null));
+
+    let ctx = tls_client();
+    if (!ctx.trustFile(a[1])) { print("trustFile failed"); exit(1); }
+    // The certificate names localhost, not the address.
+    print("wrong name refused "
+          + str(wss_connect_with("wss://127.0.0.1:" + a[0] + "/ws", [], ctx) == null));
+
+    let ws = wss_connect_with(url, ["chat.v1"], ctx);
+    if (ws == null) { print("connect failed"); exit(1); }
+    print("protocol " + ws.protocol);
+    ws.sendText("over tls");
+    print(ws.recv().text());
+    let big = bytes(70000);
+    big[69999] = 9 as byte;
+    ws.sendBinary(big);
+    let b = ws.recv();
+    print("binary " + str(b.data.len) + " " + str(b.data[69999] as int));
+    ws.sendText("close");
+    let c = ws.recv();
+    print("closed " + str(c.isClose()) + " " + str(ws.peerCode()) + " [" + ws.peerReason() + "]");
+}

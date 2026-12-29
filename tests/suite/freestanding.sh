@@ -78,6 +78,19 @@ else
     echo "FAIL freestanding_uring_stub (vyto/net/uring's VT_NO_LIBC arm does not build, or reaches libc)"
     fail=1
 fi
+# vyto/net/websocket's shim takes its mask bytes from getrandom, /dev/urandom
+# or rand(). Read with nm: the stub arm defines ws_random and the two codec
+# loops, and reaches none of those.
+if ./vytoc build tests/fixtures/websocket_freestanding.vt --freestanding --cc gcc \
+        -o examples/.vyto-cache/libws_fs.a >/dev/null 2>&1 &&
+   nm examples/.vyto-cache/libws_fs.a 2>/dev/null | grep -q ' T ws_random$' &&
+   nm examples/.vyto-cache/libws_fs.a 2>/dev/null | grep -q ' T ws_xor_mask$' &&
+   ! nm examples/.vyto-cache/libws_fs.a 2>/dev/null | grep -qE ' U (getrandom|fopen|fread|rand|srand|time|BCryptGenRandom)$'; then
+    echo "PASS freestanding_websocket_stub"
+else
+    echo "FAIL freestanding_websocket_stub (vyto/net/websocket's VT_NO_LIBC arm does not build, or reaches libc)"
+    fail=1
+fi
 # A freestanding archive holds the objects of the build that made it. It was
 # rebuilt only when Vyto code compiled, so a shim edit never reached it: B's
 # build kept A's object, and so did A's again (a cache hit). Every step is

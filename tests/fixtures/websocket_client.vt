@@ -1,0 +1,49 @@
+// vyto/net/websocket's blocking client against the hub of websocket_hub.vt,
+// for tests/suite/websocket.sh:
+//
+//     websocket_client PORT
+//
+// Prints one line per step; the script compares the whole output.
+import { ws_connect, ws_connect_with, WS_TEXT, WS_BINARY, WS_CLOSE } from "vyto/net/websocket";
+import { exit } from "vyto/os";
+
+fn main() {
+    let a = args();
+    if (a.len != 1) { print("usage: websocket_client PORT"); exit(2); }
+    let base = "ws://127.0.0.1:" + a[0];
+
+    let ws = ws_connect_with(base + "/ws?tag=vyto", ["chat.v1", "chat.v2"]);
+    if (ws == null) { print("connect failed"); exit(1); }
+    print("protocol " + ws.protocol);
+    ws.sendText("héllo");
+    let m = ws.recv();
+    print("text " + str(m.isText()) + " " + m.text());
+    ws.sendText("tag");
+    print(ws.recv().text());
+    // 70000 bytes: a 64-bit length both ways, masked on the way out.
+    let big = bytes(70000);
+    for (let i in 0..big.len) { big[i] = (i % 251) as byte; }
+    ws.sendBinary(big);
+    let b = ws.recv();
+    let same = b.isBinary() && b.data.len == big.len;
+    if (same) { for (let i in 0..big.len) { if (b.data[i] != big[i]) { same = false; } } }
+    print("binary echo " + str(same));
+    ws.ping();
+    let p = ws.recv();
+    print("pong " + str(p.opcode == 10));
+    ws.sendText("close");
+    let c = ws.recv();
+    print("closed " + str(c.isClose()) + " " + str(ws.peerCode()) + " [" + ws.peerReason()
+          + "] open=" + str(ws.open));
+
+    // The client closes first this time.
+    let w2 = ws_connect(base + "/ws");
+    if (w2 == null) { print("connect 2 failed"); exit(1); }
+    print("no protocol [" + w2.protocol + "]");
+    w2.closeWith(1000, "bye now");
+    print("client closed, open=" + str(w2.open));
+
+    // Refusals: no WebSocket route, and wss:// (another module).
+    print("refused 404 " + str(ws_connect(base + "/nope") == null));
+    print("refused wss " + str(ws_connect("wss://127.0.0.1:" + a[0] + "/ws") == null));
+}

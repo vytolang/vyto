@@ -1,28 +1,53 @@
-// vyto/net/websocket — an RFC 6455 client, built on vyto/net/socket.
+// vyto/net/websocket — RFC 6455: the frame codec, a blocking client, and a
+// blocking server end. The non-blocking server that holds thousands of
+// connections in one process is vyto/net/websocket/server.
 //
-//     let ws = ws_connect("ws://echo.websocket.events/");
+//     let ws = ws_connect("ws://127.0.0.1:8080/chat");
 //     if (ws != null) {
 //         ws.sendText("hello");
 //         let m = ws.recv();
-//         print(m.text());
-//         ws.close(1000);
+//         if (m.isText()) { print(m.text()); }
+//         ws.close(WS_CLOSE_NORMAL);
 //     }
 //
-// Blocking (Vyto has no threads): `recv` waits for the next data frame, and
-// transparently answers a server ping with a pong before continuing. The
-// socket is owned by the WebSocket and closed on teardown. Client frames are
-// masked with random keys (RFC 6455 requirement); the only native code is the
-// random-byte source — SHA-1 and framing are pure Vyto here, and base64 comes
-// from vyto/util/mime, re-exported below. `ws://` only for now;
-// `wss://` (TLS) is a follow-up. Failure is soft: ws_connect returns null.
+// What is here, in layers:
+//
+// - **The codec.** `ws_head` builds a frame header, `ws_frame` a whole frame,
+//   and `WsParser` turns bytes into messages incrementally: feed it what
+//   arrived, then call next() until WS_NEED. It reassembles fragmented
+//   messages, answers nothing itself, and refuses what RFC 6455 forbids with
+//   the close code the RFC names (errorCode()). The client and the server both
+//   run on it, so the rules live in one place.
+// - **`WebSocket`**, blocking. `recv` waits for the next data, pong or close
+//   message, answering pings on the way. A close from the peer is echoed.
+//
+// ROLES MATTER ON THE WIRE. A client masks every frame it sends and refuses a
+// masked one; a server sends unmasked and refuses an unmasked one (RFC 6455
+// 5.1). A browser drops the connection on the first masked frame from a
+// server. `ws_connect` makes the client end; `ws_server_socket(sock)` makes the
+// server end of a socket that has already answered the 101, for
+// `res.upgrade(cb)` users. That one parks a worker for the connection's whole
+// life; vyto/net/websocket/server does not.
+//
+// Limits: a message over `max_message` bytes (1 MiB by default, a
+// constructor argument) is refused with 1009 before it is buffered, whatever
+// length its header declares. Text is checked as UTF-8 (1007).
+//
+// Subprotocols: `ws_connect_with(url, ["chat.v2", "chat.v1"])` offers them,
+// and `ws.protocol` is the one the server picked ("" for none). A pick the
+// client never offered fails the connection, as RFC 6455 4.1 says.
+//
+// `ws://` only here; `wss://` is vyto/net/websocket/wss, a module of its own so
+// that a program that does not use TLS does not link libssl. Failure is soft:
+// ws_connect returns null.
 
 import { Socket, socket_connect } from "vyto/net/socket";
-// base64 now lives in vyto/util/mime — one O(n) implementation with a decoder,
-// rather than the O(n²) encode-only copy this module used to carry. Importing
-// it re-exports it, so `import { base64_encode } from "vyto/net/websocket"`
-// keeps resolving, and callers gain base64_decode for free.
+// base64 lives in vyto/util/mime and sha1 in vyto/crypto. Importing them
+// re-exports them, so `import { base64_encode } from "vyto/net/websocket"`
+// keeps resolving.
 import { base64_encode, base64_decode } from "vyto/util/mime";
 import { sha1 } from "vyto/crypto";
+import { StringBuilder, utf8_valid } from "vyto/util/text";
 
 // ws_random masks frames with BCryptGenRandom on Windows; POSIX uses
 // getrandom/urandom and needs no library.
@@ -30,14 +55,441 @@ import { sha1 } from "vyto/crypto";
 
 extern "C" {
     fn ws_random(out: cstring, n: i32);
+    fn ws_xor_mask(buf: cstring, off: i64, n: i64, mask: cstring);
+    fn ws_copy(dst: cstring, doff: i64, src: cstring, soff: i64, n: i64);
 }
 
+// Opcodes.
 export const WS_CONT:   int = 0;
 export const WS_TEXT:   int = 1;
 export const WS_BINARY: int = 2;
 export const WS_CLOSE:  int = 8;
 export const WS_PING:   int = 9;
 export const WS_PONG:   int = 10;
+
+// WsParser.next() results that are not opcodes.
+export const WS_NEED:  int = -1;    // no complete message yet: feed more bytes
+export const WS_ERROR: int = -2;    // a protocol violation: close with errorCode()
+
+// Close codes (RFC 6455 7.4.1).
+export const WS_CLOSE_NORMAL:       int = 1000;
+export const WS_CLOSE_GOING_AWAY:   int = 1001;  // server shutting down, page left
+export const WS_CLOSE_PROTOCOL:     int = 1002;
+export const WS_CLOSE_UNSUPPORTED:  int = 1003;  // a data type this end does not take
+export const WS_CLOSE_NO_STATUS:    int = 1005;  // received only: the close had no code
+export const WS_CLOSE_ABNORMAL:     int = 1006;  // received only: no close frame at all
+export const WS_CLOSE_INVALID_DATA: int = 1007;  // text that is not UTF-8
+export const WS_CLOSE_POLICY:       int = 1008;
+export const WS_CLOSE_TOO_BIG:      int = 1009;
+export const WS_CLOSE_INTERNAL:     int = 1011;
+export const WS_CLOSE_TRY_LATER:    int = 1013;  // overloaded: a slow reader, say
+
+export const WS_GUID: string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+// 1 MiB. Default arguments must be literals, so the constructors below spell
+// it out: change them together.
+export const WS_DEFAULT_MAX_MESSAGE: int = 1048576;
+
+// The Sec-WebSocket-Accept value for a client's Sec-WebSocket-Key:
+// base64(SHA1(key + GUID)), RFC 6455 4.2.2.
+export fn ws_accept_key(key: string): string {
+    return base64_encode(sha1(strBytes(key + WS_GUID)));
+}
+
+// Whether a close frame may carry `code` (RFC 6455 7.4). 1005, 1006 and 1015
+// are reserved for reporting and never sent; 1004 and 1016-2999 are unassigned.
+export fn ws_close_code_valid(code: int): bool {
+    if (code >= 1000 && code <= 1003) { return true; }
+    if (code >= 1007 && code <= 1014) { return true; }
+    return code >= 3000 && code <= 4999;
+}
+
+// ---- the encoder ----------------------------------------------------------
+
+// A frame header for an `n`-byte payload, mask included when `masked`. With
+// `masked`, the payload must then be XORed with the last four bytes of this
+// header (ws_mask_payload); ws_frame does both.
+export fn ws_head(opcode: int, fin: bool, n: int, masked: bool): byte[] {
+    let ext = 0;
+    if (n > 125 && n <= 65535) { ext = 2; }
+    else if (n > 65535) { ext = 8; }
+    let mlen = 0;
+    if (masked) { mlen = 4; }
+    let h = bytes(2 + ext + mlen);
+    let b0 = opcode & 0x0F;
+    if (fin) { b0 = b0 | 0x80; }
+    h[0] = b0 as byte;
+    let mb = 0;
+    if (masked) { mb = 0x80; }
+    if (ext == 0) {
+        h[1] = (mb | n) as byte;
+    } else if (ext == 2) {
+        h[1] = (mb | 126) as byte;
+        h[2] = ((n >> 8) & 0xFF) as byte;
+        h[3] = (n & 0xFF) as byte;
+    } else {
+        h[1] = (mb | 127) as byte;
+        for (let k in 0..8) { h[2 + k] = ((n >> (56 - 8 * k)) & 0xFF) as byte; }
+    }
+    if (masked) {
+        let mask = bytes(4);
+        ws_random(mask as cstring, 4 as i32);
+        for (let k in 0..4) { h[2 + ext + k] = mask[k]; }
+    }
+    return h;
+}
+
+// A copy of b[lo, hi) masked with the key at the end of `head`.
+export fn ws_mask_payload(head: byte[], b: byte[], lo: int, hi: int): byte[] {
+    let body = b.slice(lo, hi);
+    let key = head.slice(head.len - 4, head.len);
+    ws_xor_mask(body as cstring, 0 as i64, body.len as i64, key as cstring);
+    return body;
+}
+
+// One whole frame, FIN set: what a client sends with `masked`, a server
+// without.
+export fn ws_frame(opcode: int, payload: byte[], masked: bool): byte[] {
+    let head = ws_head(opcode, true, payload.len, masked);
+    if (!masked) { return head.concat(payload); }
+    return head.concat(ws_mask_payload(head, payload, 0, payload.len));
+}
+
+// The payload of a close frame: the code, big-endian, then the reason.
+export fn ws_close_payload(code: int, reason: string): byte[] {
+    // A control frame carries at most 125 bytes, so the reason at most 123.
+    // Cut on a character boundary: a split one would make the reason invalid
+    // UTF-8, which the peer must refuse with 1007.
+    let n = reason.len;
+    if (n > 123) {
+        n = 123;
+        while (n > 0 && ((reason[n] as int) & 0xC0) == 0x80) { n -= 1; }
+    }
+    let p = bytes(2 + n);
+    p[0] = ((code >> 8) & 0xFF) as byte;
+    p[1] = (code & 0xFF) as byte;
+    if (n > 0) { ws_copy(p as cstring, 2 as i64, reason.cstr(), 0 as i64, n as i64); }
+    return p;
+}
+
+// A whole frame of `s`, unmasked when sent by a server, in one allocation:
+// the head and the string's bytes, with no byte[] of the string between.
+export fn ws_frame_str(opcode: int, s: string, masked: bool): byte[] {
+    if (masked) { return ws_frame(opcode, ws_bytes(s), true); }
+    let head = ws_head(opcode, true, s.len, false);
+    let f = bytes(head.len + s.len);
+    ws_copy(f as cstring, 0 as i64, head as cstring, 0 as i64, head.len as i64);
+    if (s.len > 0) {
+        ws_copy(f as cstring, head.len as i64, s.cstr(), 0 as i64, s.len as i64);
+    }
+    return f;
+}
+
+// ---- the parser -----------------------------------------------------------
+
+// Bytes in, messages out, one call at a time:
+//
+//     p.feed(buf, off, n);
+//     while (true) {
+//         let k = p.next();
+//         if (k == WS_NEED) { break; }
+//         if (k == WS_ERROR) { close(p.errorCode(), p.errorText()); break; }
+//         ... k is WS_TEXT, WS_BINARY, WS_PING, WS_PONG or WS_CLOSE;
+//         ... the message is p.payload() / p.text(), a close's p.closeCode()
+//     }
+//
+// DRAIN TO WS_NEED BEFORE THE NEXT FEED. Whole frames are parsed straight out
+// of the caller's buffer, with no copy; only the bytes of an incomplete frame
+// are carried over, and they are copied when next() returns WS_NEED. A buffer
+// the caller reuses (vyto/net/server's shared receive buffer) is therefore
+// safe only once next() has said WS_NEED. Between messages the parser holds no
+// buffer at all.
+//
+// `from_client` is the role check: true for a server, which must receive
+// masked frames, false for a client, which must not.
+export class WsParser {
+    from_client: bool;
+    max_message: int;
+
+    // The input being parsed: the caller's buffer, or `hold` when a frame was
+    // split across feeds.
+    src: byte[];
+    pos: int;
+    end: int;
+    in_hold: bool;
+    hold: byte[];
+    hold_used: int;
+
+    // A fragmented message in progress: its opcode (0 when none) and the
+    // payload so far.
+    frag_op: int;
+    frag: byte[];
+
+    // The message next() just returned.
+    msg: byte[];
+    close_code: int;
+    close_reason: string;
+
+    err_code: int;
+    err_text: string;
+    dead: bool;
+    no_bytes: byte[];     // the empty buffer every idle slot points at
+
+    fn init(from_client: bool, max_message: int = 1048576) {
+        this.from_client = from_client;
+        this.max_message = max_message;
+        this.no_bytes = bytes(0);
+        this.src = this.no_bytes;
+        this.pos = 0;
+        this.end = 0;
+        this.in_hold = false;
+        this.hold = this.no_bytes;
+        this.hold_used = 0;
+        this.frag_op = 0;
+        this.frag = this.no_bytes;
+        this.msg = this.no_bytes;
+        this.close_code = 0;
+        this.close_reason = "";
+        this.err_code = 0;
+        this.err_text = "";
+        this.dead = false;
+    }
+
+    // Hand over b[off, off+n). Read through next().
+    fn feed(b: byte[], off: int, n: int) {
+        if (n <= 0 || this.dead) { return; }
+        if (this.end > this.pos || this.hold_used > 0) {
+            // Bytes are carried over (or the last feed was not drained):
+            // append behind them.
+            this.stash(n);
+            this.ensure_hold(this.hold_used + n);
+            ws_copy(this.hold as cstring, this.hold_used as i64, b as cstring,
+                    off as i64, n as i64);
+            this.hold_used += n;
+            this.src = this.hold;
+            this.in_hold = true;
+            this.pos = 0;
+            this.end = this.hold_used;
+            return;
+        }
+        this.src = b;
+        this.pos = off;
+        this.end = off + n;
+        this.in_hold = false;
+    }
+
+    // The next complete message: an opcode, WS_NEED or WS_ERROR. Data frames
+    // come back whole (fragments are joined); pings, pongs and closes come
+    // back as they arrive, including between the fragments of a message.
+    fn next(): int {
+        if (this.dead) { return WS_ERROR; }
+        while (true) {
+            let avail = this.end - this.pos;
+            if (avail < 2) { return this.need(0); }
+            let s = this.src;
+            let p = this.pos;
+            let b0 = s[p] as int;
+            let b1 = s[p + 1] as int;
+            let fin = (b0 & 0x80) != 0;
+            if ((b0 & 0x70) != 0) {
+                return this.fail(WS_CLOSE_PROTOCOL, "reserved bits set with no extension");
+            }
+            let op = b0 & 0x0F;
+            let masked = (b1 & 0x80) != 0;
+            let len = b1 & 0x7F;
+            let h = 2;
+            if (len == 126) {
+                if (avail < 4) { return this.need(0); }
+                len = ((s[p + 2] as int) << 8) | (s[p + 3] as int);
+                h = 4;
+            } else if (len == 127) {
+                if (avail < 10) { return this.need(0); }
+                if (((s[p + 2] as int) & 0x80) != 0) {
+                    return this.fail(WS_CLOSE_PROTOCOL, "a length past 2^63");
+                }
+                len = 0;
+                for (let k in 0..8) { len = (len << 8) | (s[p + 2 + k] as int); }
+                h = 10;
+            }
+            if (masked != this.from_client) {
+                if (this.from_client) {
+                    return this.fail(WS_CLOSE_PROTOCOL, "an unmasked frame from a client");
+                }
+                return this.fail(WS_CLOSE_PROTOCOL, "a masked frame from a server");
+            }
+            let ctrl = op >= 8;
+            if (ctrl) {
+                if (op != WS_CLOSE && op != WS_PING && op != WS_PONG) {
+                    return this.fail(WS_CLOSE_PROTOCOL, "unknown opcode " + str(op));
+                }
+                if (!fin) { return this.fail(WS_CLOSE_PROTOCOL, "a fragmented control frame"); }
+                if (len > 125) {
+                    return this.fail(WS_CLOSE_PROTOCOL, "a control frame over 125 bytes");
+                }
+            } else {
+                if (op != WS_CONT && op != WS_TEXT && op != WS_BINARY) {
+                    return this.fail(WS_CLOSE_PROTOCOL, "unknown opcode " + str(op));
+                }
+                if (op == WS_CONT && this.frag_op == 0) {
+                    return this.fail(WS_CLOSE_PROTOCOL, "a continuation with no message to continue");
+                }
+                if (op != WS_CONT && this.frag_op != 0) {
+                    return this.fail(WS_CLOSE_PROTOCOL, "a new message inside a fragmented one");
+                }
+                // Refused on the header, before a byte of it is buffered.
+                if (len > this.max_message - this.frag.len) {
+                    return this.fail(WS_CLOSE_TOO_BIG, "a message over "
+                                     + str(this.max_message) + " bytes");
+                }
+            }
+            let mlen = 0;
+            if (masked) { mlen = 4; }
+            let total = h + mlen + len;
+            if (avail < total) { return this.need(total); }
+
+            let body = s.slice(p + h + mlen, p + total);
+            if (masked && len > 0) {
+                let key = s.slice(p + h, p + h + 4);
+                ws_xor_mask(body as cstring, 0 as i64, len as i64, key as cstring);
+            }
+            this.pos = p + total;
+
+            if (ctrl) {
+                if (op == WS_CLOSE) { return this.take_close(body); }
+                this.msg = body;
+                return op;
+            }
+            if (!fin) {
+                if (op != WS_CONT) { this.frag_op = op; this.frag = body; }
+                else { this.frag = this.frag.concat(body); }
+                continue;
+            }
+            let mop = op;
+            let whole = body;
+            if (op == WS_CONT) {
+                mop = this.frag_op;
+                whole = this.frag.concat(body);
+                this.frag_op = 0;
+                this.frag = this.no_bytes;
+            }
+            if (mop == WS_TEXT && !utf8_valid(whole, 0, whole.len)) {
+                return this.fail(WS_CLOSE_INVALID_DATA, "text that is not UTF-8");
+            }
+            this.msg = whole;
+            return mop;
+        }
+        return WS_NEED;
+    }
+
+    // The message next() returned: a copy the caller may keep.
+    fn payload(): byte[] { return this.msg; }
+    fn text(): string { return strbytes(this.msg, 0, this.msg.len); }
+    // After WS_CLOSE: the peer's code (WS_CLOSE_NO_STATUS when it sent none)
+    // and reason.
+    fn closeCode(): int { return this.close_code; }
+    fn closeReason(): string { return this.close_reason; }
+    // After WS_ERROR: the code to close with, and why.
+    fn errorCode(): int { return this.err_code; }
+    fn errorText(): string { return this.err_text; }
+
+    fn take_close(body: byte[]): int {
+        this.msg = body;
+        if (body.len == 0) {
+            this.close_code = WS_CLOSE_NO_STATUS;
+            this.close_reason = "";
+            return WS_CLOSE;
+        }
+        if (body.len == 1) { return this.fail(WS_CLOSE_PROTOCOL, "a one-byte close payload"); }
+        let code = ((body[0] as int) << 8) | (body[1] as int);
+        if (!ws_close_code_valid(code)) {
+            return this.fail(WS_CLOSE_PROTOCOL, "close code " + str(code));
+        }
+        if (!utf8_valid(body, 2, body.len)) {
+            return this.fail(WS_CLOSE_INVALID_DATA, "a close reason that is not UTF-8");
+        }
+        this.close_code = code;
+        this.close_reason = strbytes(body, 2, body.len);
+        return WS_CLOSE;
+    }
+
+    fn fail(code: int, why: string): int {
+        this.dead = true;
+        this.err_code = code;
+        this.err_text = why;
+        this.src = this.no_bytes;
+        this.hold = this.no_bytes;
+        this.hold_used = 0;
+        this.frag = this.no_bytes;
+        this.pos = 0;
+        this.end = 0;
+        return WS_ERROR;
+    }
+
+    // Out of complete frames. Keep the incomplete one's bytes (sized for the
+    // whole frame when its length is known), let everything else go.
+    // The message last returned is let go here too: a caller has read it by
+    // the time next() says WS_NEED, and an idle parser holds nothing.
+    fn need(total: int): int {
+        this.msg = this.no_bytes;
+        let rem = this.end - this.pos;
+        if (rem <= 0) {
+            this.src = this.no_bytes;
+            this.hold = this.no_bytes;
+            this.hold_used = 0;
+            this.pos = 0;
+            this.end = 0;
+            this.in_hold = false;
+            return WS_NEED;
+        }
+        let more = 0;
+        if (total > rem) { more = total - rem; }
+        this.stash(more);
+        return WS_NEED;
+    }
+
+    // Move [pos, end) to the front of `hold`, which then becomes the input,
+    // with room for `want` bytes more behind it.
+    fn stash(want: int) {
+        let rem = this.end - this.pos;
+        if (rem <= 0) {
+            this.hold_used = 0;
+            this.pos = 0;
+            this.end = 0;
+            return;
+        }
+        if (this.in_hold) {
+            if (this.pos > 0) {
+                ws_copy(this.hold as cstring, 0 as i64, this.hold as cstring,
+                        this.pos as i64, rem as i64);
+            }
+        } else {
+            this.ensure_hold(rem + want);
+            ws_copy(this.hold as cstring, 0 as i64, this.src as cstring,
+                    this.pos as i64, rem as i64);
+        }
+        this.hold_used = rem;
+        this.src = this.hold;
+        this.in_hold = true;
+        this.pos = 0;
+        this.end = rem;
+    }
+
+    // Room for `n` bytes in `hold`, keeping what it holds.
+    fn ensure_hold(n: int) {
+        if (n <= this.hold.len) { return; }
+        let c = this.hold.len;
+        if (c < 256) { c = 256; }
+        while (c < n) { c = c * 2; }
+        let nb = bytes(c);
+        if (this.hold_used > 0) {
+            ws_copy(nb as cstring, 0 as i64, this.hold as cstring, 0 as i64,
+                    this.hold_used as i64);
+        }
+        if (this.in_hold) { this.src = nb; }
+        this.hold = nb;
+    }
+}
+
+// ---- the blocking endpoint ------------------------------------------------
 
 // A received WebSocket message.
 export class WsMessage {
@@ -52,11 +504,67 @@ export class WsMessage {
     fn isClose(): bool { return this.opcode == WS_CLOSE; }
 }
 
+// The transport under a blocking WebSocket: a plain Socket by default, TLS in
+// vyto/net/websocket/wss.
+export class WsIo {
+    // Up to `max` bytes; empty on EOF, timeout or error.
+    virtual fn read(max: int): byte[] { return bytes(0); }
+    // All of b[lo, hi), or false.
+    virtual fn writeAll(b: byte[], lo: int, hi: int): bool { return false; }
+    virtual fn close() { }
+}
+
+export class SocketIo extends WsIo {
+    sock: Socket;
+    fn init(sock: Socket) { this.sock = sock; }
+    override fn read(max: int): byte[] { return this.sock.recv(max); }
+    override fn writeAll(b: byte[], lo: int, hi: int): bool {
+        let rest = b;
+        if (lo != 0 || hi != b.len) { rest = b.slice(lo, hi); }
+        while (rest.len > 0) {
+            let n = this.sock.send(rest);
+            if (n <= 0) { return false; }
+            if (n >= rest.len) { return true; }
+            rest = rest.slice(n, rest.len);
+        }
+        return true;
+    }
+    override fn close() { this.sock.close(); }
+}
+
+const READ_CHUNK: int = 16384;
+
 export class WebSocket {
     sock: Socket;
+    io: WsIo;
     open: bool;
+    is_server: bool;      // this end is the server: it sends unmasked
+    protocol: string;     // the subprotocol the handshake agreed, or ""
+    parser: WsParser;
+    sent_close: bool;
+    // After recv() returned a close: what the peer sent.
+    peer_code: int;
+    peer_reason: string;
+    // After recv() returned a close of our making: why the connection failed.
+    error_text: string;
 
-    fn init(sock: Socket) { this.sock = sock; this.open = true; }
+    // `server`: this is the server end (see the header). Most code wants
+    // ws_connect or ws_server_socket instead.
+    fn init(sock: Socket, server: bool = false, max_message: int = 1048576) {
+        this.sock = sock;
+        this.io = new SocketIo(sock);
+        this.open = true;
+        this.is_server = server;
+        this.protocol = "";
+        this.parser = new WsParser(server, max_message);
+        this.sent_close = false;
+        this.peer_code = 0;
+        this.peer_reason = "";
+        this.error_text = "";
+    }
+
+    // Run over another transport (TLS). Call before the first send or recv.
+    fn useIo(io: WsIo) { this.io = io; }
 
     fn sendText(s: string) { this.sendFrame(WS_TEXT, strBytes(s)); }
     fn sendBinary(b: byte[]) { this.sendFrame(WS_BINARY, b); }
@@ -64,124 +572,202 @@ export class WebSocket {
 
     fn sendFrame(opcode: int, payload: byte[]) {
         if (!this.open) { return; }
-        this.sock.send(encodeFrame(opcode, payload));
+        let f = ws_frame(opcode, payload, !this.is_server);
+        if (!this.io.writeAll(f, 0, f.len)) { this.open = false; }
     }
 
-    // Treat a short read / oversized frame as a dead connection: stop and hand
-    // the caller a close message instead of panicking on a truncated frame.
-    fn dead(): WsMessage {
-        this.open = false;
+    // The connection failed: close with `code` and hand the caller a close.
+    fn fail(code: int, why: string): WsMessage {
+        this.error_text = why;
+        this.close(code);
         return new WsMessage(WS_CLOSE, bytes(0));
     }
 
-    // Block for the next data frame. Server pings are answered with a pong and
-    // skipped; a close frame sets open=false and is returned to the caller.
+    fn dead(): WsMessage {
+        this.open = false;
+        this.peer_code = WS_CLOSE_ABNORMAL;
+        return new WsMessage(WS_CLOSE, bytes(0));
+    }
+
+    // Block for the next data, pong or close message. Pings are answered and
+    // skipped. A close from the peer is echoed (RFC 6455 5.5.1), after which
+    // the connection is closed and `open` is false; peerCode() says why.
     fn recv(): WsMessage {
-        let h2 = readExact(this.sock, 2);
-        if (h2.len < 2) { return this.dead(); }
-        let b0 = h2[0] as int;
-        let b1 = h2[1] as int;
-        let opcode = b0 & 0x0F;
-        let masked = (b1 & 0x80) != 0;
-        let len = b1 & 0x7F;
-        if (len == 126) {
-            let e = readExact(this.sock, 2);
-            if (e.len < 2) { return this.dead(); }
-            len = ((e[0] as int) << 8) | (e[1] as int);
-        } else if (len == 127) {
-            let e = readExact(this.sock, 8);
-            if (e.len < 8) { return this.dead(); }
-            len = 0;
-            let k = 0;
-            while (k < 8) { len = (len << 8) | (e[k] as int); k += 1; }
+        while (true) {
+            let k = this.parser.next();
+            if (k == WS_ERROR) {
+                return this.fail(this.parser.errorCode(), this.parser.errorText());
+            }
+            if (k == WS_NEED) {
+                if (!this.open) { return this.dead(); }
+                let chunk = this.io.read(READ_CHUNK);
+                if (chunk.len == 0) { return this.dead(); }
+                this.parser.feed(chunk, 0, chunk.len);
+                continue;
+            }
+            if (k == WS_PING) {
+                this.sendFrame(WS_PONG, this.parser.payload());
+                continue;
+            }
+            if (k == WS_CLOSE) {
+                this.peer_code = this.parser.closeCode();
+                this.peer_reason = this.parser.closeReason();
+                let echo = this.peer_code;
+                if (echo == WS_CLOSE_NO_STATUS) { echo = WS_CLOSE_NORMAL; }
+                this.close(echo);
+                return new WsMessage(WS_CLOSE, this.parser.payload());
+            }
+            return new WsMessage(k, this.parser.payload());
         }
-        // cap the declared payload (the wire allows a full 64-bit length —
-        // don't let a hostile server drive an arbitrarily large allocation)
-        if (len < 0 || len > 67108864) { return this.dead(); } // 64 MiB
-        let mask = bytes(4);
-        if (masked) {
-            mask = readExact(this.sock, 4);
-            if (mask.len < 4) { return this.dead(); }
-        }
-        let payload = bytes(0);
-        if (len > 0) {
-            payload = readExact(this.sock, len);
-            if (payload.len < len) { return this.dead(); }
-        }
-        if (masked) {
-            let i = 0;
-            while (i < len) { payload[i] = ((payload[i] as int) ^ (mask[i & 3] as int)) as byte; i += 1; }
-        }
-        if (opcode == WS_PING) {
-            this.sendFrame(WS_PONG, payload);
-            return this.recv();
-        }
-        if (opcode == WS_CLOSE) { this.open = false; }
-        return new WsMessage(opcode, payload);
+        return this.dead();
     }
 
-    fn close(code: int) {
+    // What the peer's close said: its code (WS_CLOSE_NO_STATUS when it sent
+    // none, WS_CLOSE_ABNORMAL when the connection simply dropped) and reason.
+    fn peerCode(): int { return this.peer_code; }
+    fn peerReason(): string { return this.peer_reason; }
+
+    // Send a close frame (once) and close the connection.
+    fn close(code: int) { this.closeWith(code, ""); }
+
+    fn closeWith(code: int, reason: string) {
+        if (this.open && !this.sent_close) {
+            this.sent_close = true;
+            let f = ws_frame(WS_CLOSE, ws_close_payload(code, reason), !this.is_server);
+            let _ = this.io.writeAll(f, 0, f.len);
+        }
         if (this.open) {
-            let p = bytes(2);
-            p[0] = ((code >> 8) & 0xFF) as byte;
-            p[1] = (code & 0xFF) as byte;
-            this.sendFrame(WS_CLOSE, p);
             this.open = false;
+            this.io.close();
         }
-        this.sock.close();
     }
 
-    deinit { if (this.open) { this.close(1000); } }
+    deinit { if (this.open) { this.close(WS_CLOSE_NORMAL); } }
 }
 
-// Open a WebSocket to a ws:// URL. Null on parse error, connect failure, or a
-// non-101 handshake response.
-export fn ws_connect(url: string): WebSocket {
-    if (!url.starts_with("ws://")) { return null; } // wss:// (TLS) not yet supported
-    let rest = url.slice(5, url.len);
+// The server end of `sock`, which has already answered the client's upgrade
+// with a 101 (see ws_accept_key). Blocking: whoever holds it is parked until
+// the connection closes. For many connections use vyto/net/websocket/server.
+export fn ws_server_socket(sock: Socket, max_message: int = 1048576): WebSocket {
+    return new WebSocket(sock, true, max_message);
+}
+
+// The parts of a ws:// or wss:// URL.
+export class WsUrl {
+    ok: bool;
+    secure: bool;
+    host: string;
+    port: int;
+    hostport: string;     // as it goes in the Host header
+    path: string;
+}
+
+export fn ws_parse_url(url: string): WsUrl {
+    let u = new WsUrl();
+    let rest = "";
+    if (url.starts_with("ws://")) { rest = url.slice(5, url.len); u.port = 80; }
+    else if (url.starts_with("wss://")) { rest = url.slice(6, url.len); u.port = 443; u.secure = true; }
+    else { return u; }
     let slash = rest.index_of("/");
-    let hostport = rest;
-    let path = "/";
+    u.hostport = rest;
+    u.path = "/";
     if (slash >= 0) {
-        hostport = rest.slice(0, slash);
-        path = rest.slice(slash, rest.len);
+        u.hostport = rest.slice(0, slash);
+        u.path = rest.slice(slash, rest.len);
     }
-    let host = hostport;
-    let port = 80;
-    let colon = hostport.index_of(":");
+    u.host = u.hostport;
+    let colon = u.hostport.index_of(":");
     if (colon >= 0) {
-        host = hostport.slice(0, colon);
-        port = hostport.slice(colon + 1, hostport.len).to_int();
+        u.host = u.hostport.slice(0, colon);
+        let ps = u.hostport.slice(colon + 1, u.hostport.len);
+        if (!ps.is_int()) { return u; }
+        u.port = ps.to_int();
     }
+    if (u.host.len == 0) { return u; }
+    u.ok = true;
+    return u;
+}
 
-    let sock = socket_connect(host, port);
-    if (sock == null) { return null; }
-    sock.setTimeoutMs(10000);
+// The client's opening request, and the key the answer must match.
+export class WsHandshake {
+    request: string;
+    accept: string;       // the Sec-WebSocket-Accept the server must return
+}
 
+// `protocols`, if any, go out as Sec-WebSocket-Protocol in preference order.
+export fn ws_client_handshake(u: WsUrl, protocols: string[]): WsHandshake {
     let keyBytes = bytes(16);
     ws_random(keyBytes as cstring, 16 as i32);
     let key = base64_encode(keyBytes);
+    let sb = new StringBuilder(256);
+    sb.append("GET ").append(u.path).append(" HTTP/1.1\r\n")
+      .append("Host: ").append(u.hostport).append("\r\n")
+      .append("Upgrade: websocket\r\n")
+      .append("Connection: Upgrade\r\n")
+      .append("Sec-WebSocket-Key: ").append(key).append("\r\n")
+      .append("Sec-WebSocket-Version: 13\r\n");
+    if (protocols.len > 0) {
+        sb.append("Sec-WebSocket-Protocol: ").append(protocols.join(", ")).append("\r\n");
+    }
+    sb.append("\r\n");
+    let hs = new WsHandshake();
+    hs.request = sb.toString();
+    hs.accept = ws_accept_key(key);
+    return hs;
+}
 
-    let req = "GET " + path + " HTTP/1.1\r\n"
-            + "Host: " + hostport + "\r\n"
-            + "Upgrade: websocket\r\n"
-            + "Connection: Upgrade\r\n"
-            + "Sec-WebSocket-Key: " + key + "\r\n"
-            + "Sec-WebSocket-Version: 13\r\n\r\n";
-    sock.sendText(req);
+// Check a server's answer to ws_client_handshake: a 101 carrying the right
+// Sec-WebSocket-Accept (RFC 6455 4.1 -- a mismatch means this is not a real
+// WebSocket endpoint: a transparent proxy or a broken server). The protocol
+// the server picked, or "" when none; null when the answer is refused.
+export fn ws_check_answer(resp: string, hs: WsHandshake, protocols: string[]): string? {
+    let sp = resp.index_of(" ");
+    if (sp < 0 || !resp.slice(sp + 1, resp.len).starts_with("101")) { return null; }
+    if (ws_header_value(resp, "sec-websocket-accept") != hs.accept) { return null; }
+    let picked = ws_header_value(resp, "sec-websocket-protocol");
+    if (picked == "") { return ""; }
+    // A protocol the client never offered is a server bug, and RFC 6455 4.1
+    // says to fail the connection.
+    for (let p in protocols) { if (p == picked) { return picked; } }
+    return null;
+}
 
-    let resp = readHandshake(sock);
-    if (resp.index_of(" 101") < 0) { sock.close(); return null; }
-    // RFC 6455 §4.1: the server must echo base64(SHA1(key + magic GUID)).
-    // A mismatch means we are not talking to a real WebSocket endpoint
-    // (a transparent proxy or a broken server) — refuse the connection.
-    let expect = base64_encode(sha1(strBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
-    if (header_value(resp, "sec-websocket-accept") != expect) { sock.close(); return null; }
-    return new WebSocket(sock);
+// Open a WebSocket to a ws:// URL. Null on a bad URL, a connect failure, or a
+// handshake answer that is not a correct 101.
+export fn ws_connect(url: string): WebSocket {
+    return ws_connect_with(url, []);
+}
+
+// The same, offering `protocols` (Sec-WebSocket-Protocol); the one the server
+// picked is ws.protocol.
+export fn ws_connect_with(url: string, protocols: string[]): WebSocket {
+    let u = ws_parse_url(url);
+    if (!u.ok || u.secure) { return null; }   // wss:// is vyto/net/websocket/wss
+    let sock = socket_connect(u.host, u.port);
+    if (sock == null) { return null; }
+    let _ = sock.setTimeoutMs(10000);
+    return ws_client_open(sock, new SocketIo(sock), u, protocols);
+}
+
+// The client handshake over `io`, which already reaches the server (`sock` is
+// the socket under it): send the upgrade, check the answer, and hand back the
+// connection. Null, with `io` closed, when the server refused. For a transport
+// of its own, as vyto/net/websocket/wss does for TLS.
+export fn ws_client_open(sock: Socket, io: WsIo, u: WsUrl, protocols: string[]): WebSocket {
+    let hs = ws_client_handshake(u, protocols);
+    let req = ws_bytes(hs.request);
+    if (!io.writeAll(req, 0, req.len)) { io.close(); return null; }
+    let resp = ws_read_head(io);
+    let picked = ws_check_answer(resp, hs, protocols);
+    if (picked == null) { io.close(); return null; }
+    let ws = new WebSocket(sock);
+    ws.useIo(io);
+    ws.protocol = picked;
+    return ws;
 }
 
 // Value of a header line in a raw HTTP header block (name lowercase), or "".
-fn header_value(resp: string, name: string): string {
+export fn ws_header_value(resp: string, name: string): string {
     for (let ln in resp.split("\r\n")) {
         let c = ln.index_of(":");
         if (c > 0 && ln.slice(0, c).trim().to_lower() == name) {
@@ -191,87 +777,31 @@ fn header_value(resp: string, name: string): string {
     return "";
 }
 
-// ---- framing helpers -----------------------------------------------------
-
-// Build a masked client frame (FIN set) for `payload`.
-fn encodeFrame(opcode: int, payload: byte[]): byte[] {
-    let n = payload.len;
-    let hdr = 2;
-    if (n > 125 && n <= 65535) { hdr = 4; }
-    else if (n > 65535) { hdr = 10; }
-    let total = hdr + 4 + n;
-    let f = bytes(total);
-    f[0] = (0x80 | opcode) as byte;
-    if (n <= 125) {
-        f[1] = (0x80 | n) as byte;
-    } else if (n <= 65535) {
-        f[1] = (0x80 | 126) as byte;
-        f[2] = ((n >> 8) & 0xFF) as byte;
-        f[3] = (n & 0xFF) as byte;
-    } else {
-        f[1] = (0x80 | 127) as byte;
-        f[6] = ((n >> 24) & 0xFF) as byte;
-        f[7] = ((n >> 16) & 0xFF) as byte;
-        f[8] = ((n >> 8) & 0xFF) as byte;
-        f[9] = (n & 0xFF) as byte;
-    }
-    let maskOff = hdr;
-    let mask = bytes(4);
-    ws_random(mask as cstring, 4 as i32);
-    f[maskOff] = mask[0];
-    f[maskOff + 1] = mask[1];
-    f[maskOff + 2] = mask[2];
-    f[maskOff + 3] = mask[3];
-    let po = maskOff + 4;
-    let i = 0;
-    while (i < n) {
-        f[po + i] = ((payload[i] as int) ^ (mask[i & 3] as int)) as byte;
-        i += 1;
-    }
-    return f;
-}
-
-// Read exactly `n` bytes (empty on EOF/timeout before `n` arrive).
-fn readExact(sock: Socket, n: int): byte[] {
-    if (n <= 0) { return bytes(0); }
-    let out = bytes(n);
-    let got = 0;
-    while (got < n) {
-        let chunk = sock.recv(n - got);
-        if (chunk.len == 0) { return bytes(0); }
-        let j = 0;
-        while (j < chunk.len) { out[got + j] = chunk[j]; j += 1; }
-        got += chunk.len;
-    }
-    return out;
-}
+// ---- small utilities -----------------------------------------------------
 
 // Read the HTTP handshake response up to the blank-line terminator, one byte at
 // a time so no frame data is consumed past the header block.
-fn readHandshake(sock: Socket): string {
-    let acc = "";
-    while (acc.len < 8192) {
-        let b = sock.recv(1);
+// An HTTP response head, read a byte at a time so not one byte of the first
+// frame behind it is taken from the transport.
+export fn ws_read_head(io: WsIo): string {
+    let sb = new StringBuilder(256);
+    let tail = 0;           // the last four bytes, to spot the blank line
+    while (sb.len() < 8192) {
+        let b = io.read(1);
         if (b.len == 0) { break; }
-        acc = acc + strbytes(b, b.len);
-        if (acc.ends_with("\r\n\r\n")) { break; }
+        let c = b[0] as int;
+        sb.appendByte(c);
+        tail = ((tail << 8) | c) & 0xFFFFFFFF;
+        if (tail == 0x0D0A0D0A) { break; }
     }
-    return acc;
+    return sb.toString();
 }
 
-// ---- small utilities -----------------------------------------------------
-
-fn strBytes(s: string): byte[] {
+// A string's bytes, in one copy.
+export fn ws_bytes(s: string): byte[] {
     let b = bytes(s.len);
-    let i = 0;
-    while (i < s.len) { b[i] = s[i] as byte; i += 1; }
+    if (s.len > 0) { ws_copy(b as cstring, 0 as i64, s.cstr(), 0 as i64, s.len as i64); }
     return b;
 }
 
-// 32-bit rotate-left on values kept masked to 32 bits.
-// sha1 now lives in vyto/crypto — it is a general primitive with no native
-// cost, and a MySQL driver needs it for mysql_native_password without wanting
-// the whole of this package (and its bcrypt link) dragged along. Importing it
-// re-exports it, so `import { sha1 } from "vyto/net/websocket"` keeps
-// resolving. Same move base64 made to vyto/util/mime, for the same reason.
-
+fn strBytes(s: string): byte[] { return ws_bytes(s); }

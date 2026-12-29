@@ -1,0 +1,154 @@
+// vyto/net/websocket's frame codec, with no socket: the RFC 6455 5.7 example
+// frames byte for byte, a frame fed one byte at a time, fragments with a ping
+// between them, and every refusal with the close code the RFC names.
+import { WsParser, ws_frame, ws_head, ws_accept_key, ws_close_payload,
+         ws_close_code_valid, ws_bytes,
+         WS_TEXT, WS_BINARY, WS_PING, WS_PONG, WS_CLOSE, WS_CONT, WS_NEED, WS_ERROR }
+       from "vyto/net/websocket";
+import { utf8_valid } from "vyto/util/text";
+
+fn hex(b: byte[]): string {
+    let digits = "0123456789abcdef";
+    let out = "";
+    for (let i in 0..b.len) {
+        let v = b[i] as int;
+        out = out + digits.slice(v >> 4, (v >> 4) + 1) + digits.slice(v & 15, (v & 15) + 1);
+    }
+    return out;
+}
+
+fn of(xs: int[]): byte[] {
+    let b = bytes(xs.len);
+    for (let i in 0..xs.len) { b[i] = xs[i] as byte; }
+    return b;
+}
+
+fn kind(k: int): string {
+    if (k == WS_TEXT) { return "text"; }
+    if (k == WS_BINARY) { return "binary"; }
+    if (k == WS_PING) { return "ping"; }
+    if (k == WS_PONG) { return "pong"; }
+    if (k == WS_CLOSE) { return "close"; }
+    if (k == WS_NEED) { return "need"; }
+    if (k == WS_ERROR) { return "error"; }
+    return "?" + str(k);
+}
+
+// Parse `b` in one feed and describe every result up to WS_NEED/WS_ERROR.
+fn parse_all(p: WsParser, b: byte[]): string {
+    p.feed(b, 0, b.len);
+    let out = "";
+    while (true) {
+        let k = p.next();
+        if (out.len > 0) { out = out + " "; }
+        if (k == WS_NEED) { return out + "need"; }
+        if (k == WS_ERROR) { return out + "error " + str(p.errorCode()) + " (" + p.errorText() + ")"; }
+        if (k == WS_CLOSE) { out = out + "close " + str(p.closeCode()) + " [" + p.closeReason() + "]"; }
+        else if (k == WS_BINARY) { out = out + "binary " + str(p.payload().len); }
+        else { out = out + kind(k) + " [" + p.text() + "]"; }
+    }
+    return out;
+}
+
+fn server_sees(xs: int[]): string { return parse_all(new WsParser(true), of(xs)); }
+fn client_sees(xs: int[]): string { return parse_all(new WsParser(false), of(xs)); }
+
+fn main() {
+    print("== handshake");
+    print("accept " + ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="));
+
+    print("== RFC 6455 5.7 frames, encoded");
+    print("text   " + hex(ws_frame(WS_TEXT, ws_bytes("Hello"), false)));
+    print("ping   " + hex(ws_frame(WS_PING, ws_bytes("Hello"), false)));
+    print("head256   " + hex(ws_head(WS_BINARY, true, 256, false)));
+    print("head65536 " + hex(ws_head(WS_BINARY, true, 65536, false)));
+    print("fragment  " + hex(ws_head(WS_TEXT, false, 3, false)) + " then "
+          + hex(ws_head(WS_CONT, true, 2, false)));
+    let m = ws_frame(WS_TEXT, ws_bytes("Hello"), true);
+    print("masked: len=" + str(m.len) + " b0=" + str(m[0] as int)
+          + " mask-bit=" + str(((m[1] as int) & 0x80) != 0));
+
+    print("== RFC 6455 5.7 frames, decoded");
+    print("client, unmasked text: " + client_sees([0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]));
+    print("server, masked text:   " + server_sees([0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d,
+                                                   0x7f, 0x9f, 0x4d, 0x51, 0x58]));
+    print("client, fragments:     " + client_sees([0x01, 0x03, 0x48, 0x65, 0x6c,
+                                                   0x80, 0x02, 0x6c, 0x6f]));
+    print("server, masked pong:   " + server_sees([0x8a, 0x85, 0x37, 0xfa, 0x21, 0x3d,
+                                                   0x7f, 0x9f, 0x4d, 0x51, 0x58]));
+
+    print("== split across feeds");
+    let one = new WsParser(true);
+    let frame = of([0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]);
+    let needs = 0;
+    let got = "";
+    for (let i in 0..frame.len) {
+        one.feed(frame, i, 1);
+        let k = one.next();
+        if (k == WS_NEED) { needs += 1; } else { got = kind(k) + " [" + one.text() + "]"; }
+    }
+    print("byte at a time: " + str(needs) + " needs, then " + got);
+    let big = bytes(70000);
+    big[69999] = 7 as byte;
+    let bf = ws_frame(WS_BINARY, big, true);
+    let two = new WsParser(true, 100000);
+    two.feed(bf, 0, 3000);
+    let k1 = two.next();
+    two.feed(bf, 3000, bf.len - 3000);
+    let k2 = two.next();
+    print("70000 bytes in two feeds: " + kind(k1) + ", " + kind(k2) + " "
+          + str(two.payload().len) + " last=" + str(two.payload()[69999] as int)
+          + ", then " + kind(two.next()));
+    let pair = ws_frame(WS_TEXT, ws_bytes("a"), true).concat(ws_frame(WS_TEXT, ws_bytes("b"), true));
+    print("two frames, one feed: " + parse_all(new WsParser(true), pair));
+
+    print("== fragments, a ping between them");
+    // "Hé" split inside the é: valid once joined.
+    let fr = ws_head(WS_TEXT, false, 2, false).concat(of([0x48, 0xc3]))
+             .concat(ws_frame(WS_PING, ws_bytes("p"), false))
+             .concat(ws_head(WS_CONT, true, 1, false)).concat(of([0xa9]));
+    print(parse_all(new WsParser(false), fr));
+
+    print("== close frames");
+    print("empty:      " + client_sees([0x88, 0x00]));
+    let cp = ws_close_payload(1001, "bye");
+    print("1001 bye:   " + parse_all(new WsParser(false), ws_head(WS_CLOSE, true, cp.len, false).concat(cp)));
+    print("one byte:   " + client_sees([0x88, 0x01, 0x03]));
+    print("code 1005:  " + client_sees([0x88, 0x02, 0x03, 0xed]));
+    print("code 999:   " + client_sees([0x88, 0x02, 0x03, 0xe7]));
+    print("code 3000:  " + client_sees([0x88, 0x02, 0x0b, 0xb8]));
+    print("bad reason: " + client_sees([0x88, 0x03, 0x03, 0xe8, 0xff]));
+    print("valid codes: 1000=" + str(ws_close_code_valid(1000)) + " 1004=" + str(ws_close_code_valid(1004))
+          + " 1006=" + str(ws_close_code_valid(1006)) + " 1013=" + str(ws_close_code_valid(1013))
+          + " 2999=" + str(ws_close_code_valid(2999)) + " 4999=" + str(ws_close_code_valid(4999)));
+
+    print("== refusals");
+    print("rsv bit:            " + client_sees([0xc1, 0x00]));
+    print("unmasked to server: " + server_sees([0x81, 0x01, 0x41]));
+    print("masked to client:   " + client_sees([0x81, 0x81, 0, 0, 0, 0, 0x41]));
+    print("opcode 3:           " + client_sees([0x83, 0x00]));
+    print("opcode 11:          " + client_sees([0x8b, 0x00]));
+    print("fragmented ping:    " + client_sees([0x09, 0x00]));
+    print("ping of 126 bytes:  " + client_sees([0x89, 0x7e, 0x00, 0x7e]));
+    print("stray continuation: " + client_sees([0x80, 0x00]));
+    print("message in message: " + client_sees([0x01, 0x01, 0x41, 0x81, 0x01, 0x42]));
+    print("length past 2^63:   " + client_sees([0x82, 0x7f, 0x80, 0, 0, 0, 0, 0, 0, 0]));
+    print("bad UTF-8 text:     " + client_sees([0x81, 0x02, 0xc0, 0x80]));
+    let small = new WsParser(false, 16);
+    print("17 bytes, max 16:   " + parse_all(small, of([0x82, 0x11])));
+    let small2 = new WsParser(false, 4);
+    print("fragments past max: " + parse_all(small2, of([0x02, 0x03, 1, 2, 3, 0x80, 0x02, 4, 5])));
+    let dead = new WsParser(false);
+    let _ = parse_all(dead, of([0xc1, 0x00]));
+    print("after an error:     " + parse_all(dead, of([0x81, 0x01, 0x41])));
+
+    print("== UTF-8");
+    print("ascii=" + str(utf8_valid(ws_bytes("plain"), 0, 5))
+          + " euro=" + str(utf8_valid(of([0xe2, 0x82, 0xac]), 0, 3))
+          + " emoji=" + str(utf8_valid(of([0xf0, 0x9f, 0x98, 0x80]), 0, 4))
+          + " overlong=" + str(utf8_valid(of([0xc0, 0x80]), 0, 2))
+          + " surrogate=" + str(utf8_valid(of([0xed, 0xa0, 0x80]), 0, 3))
+          + " past-10FFFF=" + str(utf8_valid(of([0xf4, 0x90, 0x80, 0x80]), 0, 4))
+          + " cut-off=" + str(utf8_valid(of([0xe2, 0x82]), 0, 2))
+          + " lone-continuation=" + str(utf8_valid(of([0x80]), 0, 1)));
+}

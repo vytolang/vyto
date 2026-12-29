@@ -1,0 +1,89 @@
+// vyto/net/websocket/wss -- wss:// for the blocking WebSocket client.
+//
+//     let ws = wss_connect("wss://example.com/live");
+//     if (ws == null) { ... refused, unreachable, or the certificate failed }
+//     ws.sendText("hi");
+//     let m = ws.recv();
+//
+// The same WebSocket as ws_connect gives, over TLS from vyto/crypto/openssl.
+// tls_client() verifies the chain against the system trust store and checks
+// the hostname, which is the default; wss_connect_with takes another context
+// (a private CA, or a bench box with tls_client_insecure_no_verification()).
+//
+// Its own module so only a program that imports it links libssl: vyto/net/
+// websocket stays free of OpenSSL, as vyto/db/wire/tls keeps vyto/db.
+//
+// Platforms: Linux and macOS, with the system OpenSSL. On Windows only where
+// OpenSSL is provisioned (vyto/crypto/openssl's README).
+
+import { Socket, socket_connect } from "vyto/net/socket";
+import { WebSocket, WsIo, ws_parse_url, ws_client_open } from "vyto/net/websocket";
+import { TlsContext, TlsConn, tls_connect, tls_client } from "vyto/crypto/openssl";
+
+// How long a blocking read or write may wait, the handshake included.
+const WSS_TIMEOUT_MS: int = 10000;
+
+// A WsIo over a TlsConn on a BLOCKING socket with a timeout: a want-read or
+// want-write from OpenSSL there means the timeout ran out, which ends the
+// connection like EOF does on a plain socket.
+export class TlsIo extends WsIo {
+    sock: Socket;
+    tls: TlsConn;
+    buf: byte[];
+
+    fn init(sock: Socket, tls: TlsConn) {
+        this.sock = sock;
+        this.tls = tls;
+        this.buf = bytes(16384);
+    }
+
+    override fn read(max: int): byte[] {
+        let n = max;
+        if (n > this.buf.len) { n = this.buf.len; }
+        if (n <= 0) { return bytes(0); }
+        let got = this.tls.readInto(this.buf, n);
+        if (got <= 0) { return bytes(0); }
+        return this.buf.slice(0, got);
+    }
+
+    override fn writeAll(b: byte[], lo: int, hi: int): bool {
+        let off = lo;
+        while (off < hi) {
+            let n = this.tls.writeFrom(b, off, hi - off);
+            if (n <= 0) { return false; }
+            off += n;
+        }
+        return true;
+    }
+
+    // close_notify, then the socket.
+    override fn close() {
+        this.tls.close();
+        this.sock.close();
+    }
+}
+
+// Connect to a wss:// URL, verifying the server's certificate and name.
+export fn wss_connect(url: string): WebSocket {
+    return wss_connect_with(url, [], tls_client());
+}
+
+// The same, offering `protocols`, over the TLS context `ctx`.
+export fn wss_connect_with(url: string, protocols: string[], ctx: TlsContext): WebSocket {
+    let u = ws_parse_url(url);
+    if (!u.ok || !u.secure) { return null; }
+    if (ctx == null || !ctx.ok()) { return null; }
+    let sock = socket_connect(u.host, u.port);
+    if (sock == null) { return null; }
+    let _ = sock.setTimeoutMs(WSS_TIMEOUT_MS);
+    // The host, not an address, names the certificate: SNI and the hostname
+    // check both use it.
+    let tls = tls_connect(ctx, sock.fd as int, u.host);
+    if (tls == null) { sock.close(); return null; }
+    if (tls.handshakeStep() != 1) {
+        tls.close();
+        sock.close();
+        return null;
+    }
+    return ws_client_open(sock, new TlsIo(sock, tls), u, protocols);
+}

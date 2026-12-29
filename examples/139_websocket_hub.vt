@@ -1,0 +1,175 @@
+// vyto/net/websocket/server, stepped from the program's own loop: the server
+// takes one turn per step(), and two raw WebSocket clients on the same thread
+// read what it sends. The handshake, an echo, a broadcast, a refused origin,
+// the close handshake, and a drain that tells the last client "going away" --
+// all over loopback, with no thread and no second process.
+//
+// A blocking client (ws_connect) against a server in the same thread would
+// deadlock: nothing would step the server. These clients never block.
+
+import { server, Server } from "vyto/net/server";
+import { WebSocketServer, WsHandler, WsConn } from "vyto/net/websocket/server";
+import { WsParser, ws_frame_str, ws_frame, ws_close_payload, ws_accept_key, ws_bytes,
+         WS_TEXT, WS_CLOSE, WS_NEED, WS_ERROR } from "vyto/net/websocket";
+import { Socket, socket_connect } from "vyto/net/socket";
+
+class Chat extends WsHandler {
+    hub: weak WebSocketServer;
+    log: string[];
+
+    fn init() { this.log = []; }
+
+    override fn on_open(c: WsConn) { this.log.push(`open {c.id()}`); }
+
+    override fn on_text(c: WsConn, msg: string) {
+        let h = this.hub;
+        if (h == null) { return; }
+        if (msg.starts_with("all ")) {
+            let n = h.broadcastText(msg.slice(4, msg.len));
+            this.log.push(`broadcast to {n}`);
+        } else {
+            let _ = c.sendText("echo:" + msg);
+        }
+    }
+
+    override fn on_close(c: WsConn, code: int, reason: string) {
+        this.log.push(`close {c.id()} {code} [{reason}]`);
+    }
+}
+
+// One client end, non-blocking. Its buffer is its own: the parser reads
+// straight out of it until next() says WS_NEED.
+class Client {
+    sock: Socket;
+    parser: WsParser;
+    buf: byte[];
+    head: string;
+    head_done: bool;
+    tail: int;
+    eof: bool;
+
+    fn init(port: int) {
+        this.sock = socket_connect("127.0.0.1", port);
+        let _ = this.sock.setNonBlocking(true);
+        this.parser = new WsParser(false);
+        this.buf = bytes(65536);
+        this.head = "";
+        this.head_done = false;
+        this.tail = 0;
+        this.eof = false;
+    }
+
+    // Loopback takes a few hundred bytes at once; this is a demo, not a writer.
+    fn put(b: byte[]) { let _ = this.sock.trySend(b); }
+
+    fn handshake(path: string, origin: string) {
+        let req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+                  + "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                  + "Sec-WebSocket-Version: 13\r\n";
+        if (origin.len > 0) { req = req + "Origin: " + origin + "\r\n"; }
+        this.put(ws_bytes(req + "\r\n"));
+    }
+
+    fn say(text: string) { this.put(ws_frame_str(WS_TEXT, text, true)); }
+
+    // One turn of the server, then whatever arrived.
+    fn pump(srv: Server) {
+        let _ = srv.step(0);
+        let r = this.sock.tryRecvInto(this.buf, 0, this.buf.len);
+        if (r == 0) { this.eof = true; return; }
+        if (r < 0) { return; }
+        let i = 0;
+        while (i < r && !this.head_done) {
+            let c = this.buf[i] as int;
+            this.head = this.head + strbytes(this.buf, i, i + 1);
+            this.tail = ((this.tail << 8) | c) & 0xFFFFFFFF;
+            if (this.tail == 0x0D0A0D0A) { this.head_done = true; }
+            i += 1;
+        }
+        if (i < r) { this.parser.feed(this.buf, i, r - i); }
+    }
+
+    // The response's status line.
+    fn status(srv: Server): string {
+        for (let t in 0..5000) {
+            if (this.head_done || this.eof) { break; }
+            this.pump(srv);
+        }
+        return this.head.slice(0, this.head.index_of("\r\n"));
+    }
+
+    // The next message, described.
+    fn next(srv: Server): string {
+        for (let t in 0..5000) {
+            let k = this.parser.next();
+            if (k == WS_TEXT) { return "text " + this.parser.text(); }
+            if (k == WS_CLOSE) {
+                return `close {this.parser.closeCode()} [{this.parser.closeReason()}]`;
+            }
+            if (k == WS_ERROR) { return "error " + this.parser.errorText(); }
+            if (k != WS_NEED) { return `opcode {k}`; }
+            if (this.eof) { return "eof"; }
+            this.pump(srv);
+        }
+        return "nothing";
+    }
+
+    fn closed(srv: Server): bool {
+        for (let t in 0..5000) {
+            if (this.eof) { return true; }
+            this.pump(srv);
+        }
+        return false;
+    }
+}
+
+fn main() {
+    let chat = new Chat();
+    let hub = new WebSocketServer(chat);
+    chat.hub = hub;
+    let srv = server(0).bindHost("127.0.0.1").withDrainMs(2000);
+    srv.get("/chat", (req, res) => { let _ = hub.accept(req, res); });
+    srv.log.timestamps(false);
+    print("started: " + `{srv.start()}`);
+
+    let a = new Client(srv.port);
+    a.handshake("/chat", "");
+    print("a: " + a.status(srv));
+    print("a: accept key right: "
+          + `{a.head.contains("Sec-WebSocket-Accept: " + ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") + "\r\n")}`);
+    a.say("hello");
+    print("a: " + a.next(srv));
+
+    // A page on another site may not open one: no CORS for WebSockets, so the
+    // hub checks Origin itself (same-origin by default).
+    let evil = new Client(srv.port);
+    evil.handshake("/chat", "http://evil.example");
+    print("evil: " + evil.status(srv));
+
+    let b = new Client(srv.port);
+    b.handshake("/chat", "http://127.0.0.1");
+    print("b: " + b.status(srv));
+    b.say("all hi everyone");
+    print("a: " + a.next(srv));
+    print("b: " + b.next(srv));
+
+    // a closes; the hub answers with a's code and closes TCP.
+    a.put(ws_frame(WS_CLOSE, ws_close_payload(1000, "done"), true));
+    print("a: " + a.next(srv));
+    print("a: connection closed: " + `{a.closed(srv)}`);
+    print("hub holds " + `{hub.count()}`);
+
+    // stop() drains: b is told the server is going away and answers, and
+    // step() says -1 once nothing is left.
+    srv.stop();
+    print("b: " + b.next(srv));
+    b.put(ws_frame(WS_CLOSE, ws_close_payload(1001, ""), true));
+    let last = 0;
+    for (let t in 0..2000) {
+        last = srv.step(10);
+        if (last < 0) { break; }
+    }
+    print("stopped: " + `{last}`);
+    print("b: connection closed: " + `{b.closed(srv)}`);
+    for (let line in chat.log) { print(line); }
+}

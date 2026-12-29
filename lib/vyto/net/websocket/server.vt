@@ -1,0 +1,572 @@
+// vyto/net/websocket/server -- many WebSocket connections in one process.
+//
+//     class Chat extends WsHandler {
+//         hub: weak WebSocketServer;            // a back-reference, so weak
+//         fn on_text(c: WsConn, msg: string) {
+//             if (this.hub != null) { let _ = this.hub.broadcastText(msg); }
+//         }
+//     }
+//
+//     let chat = new Chat();
+//     let hub = new WebSocketServer(chat).withProtocols(["chat.v2"]);
+//     chat.hub = hub;
+//     srv.get("/ws", (req, res) => { let _ = hub.accept(req, res); });
+//
+// The connections live in vyto/net/server's own loop (res.upgradeTo), not on
+// a thread each: one worker holds thousands, under run(), runSingle() and
+// start()/step() alike. Under pre-fork run() every worker has its own hub, so
+// a broadcast reaches the connections of THIS process. Reaching all of them
+// takes something the workers share (a database, a pub/sub), or runSingle().
+//
+// Callbacks run on the server's thread, between other connections' work: a
+// callback that blocks stalls every connection of the worker. Sends never
+// block. They queue, and core writes what the socket takes.
+//
+// What the hub does so a handler does not have to:
+//
+//   * The handshake: GET with Upgrade/Connection (else 400), version 13 (else
+//     426), a well-formed key (else 400), the Origin policy (else 403), and the
+//     subprotocol, the first of withProtocols() the client offered.
+//   * ORIGIN: browsers apply no CORS to WebSockets, so any page a user visits
+//     can open one to this server with the user's cookies (cross-site
+//     WebSocket hijacking). The default is SAME-ORIGIN: an Origin header must
+//     name the host the request was sent to. withOrigins([...]) lists the ones
+//     allowed instead, allowAnyOrigin() turns the check off. A request with no
+//     Origin is not from a browser and is let through. Behind a proxy that
+//     rewrites Host, list the public origins with withOrigins().
+//   * The protocol (RFC 6455): masking, fragments joined, pings answered,
+//     UTF-8 checked (1007), oversized messages refused on their header (1009),
+//     protocol errors closed with 1002, and the close handshake both ways.
+//   * Liveness: a ping after `ping_ms` of silence, a close after `idle_ms`, and
+//     a close handshake abandoned after `close_timeout_ms`.
+//   * A slow reader: a send that would queue more than `max_queued_bytes`
+//     closes that connection with 1013 instead of growing without bound.
+//   * Shutdown: stop() or SIGTERM sends every connection close 1001 and the
+//     drain waits for them, up to its budget.
+//
+// Broadcast encodes the frame once and queues the same bytes for every
+// connection. An idle connection holds no receive buffer and no output buffer:
+// about 1.3 KB of process memory each, measured at 10,000 (2026-12-29, a
+// --release build), against about 0.4 KB for an idle keep-alive HTTP
+// connection. Kernel socket buffers come on top of both.
+//
+// Memory: your handler may keep WsConn values (a map by id(), a room), but must
+// drop them in on_close. The hub holds the handler strongly, so a handler that
+// points back at the hub needs `weak`, as above.
+
+import { ServerRequest, ServerResponse, UpgradeHandler, UpgradedConn } from "vyto/net/server";
+import { WsParser, ws_accept_key, ws_frame, ws_frame_str, ws_close_payload,
+         ws_close_code_valid,
+         WS_TEXT, WS_BINARY, WS_PING, WS_PONG, WS_CLOSE, WS_NEED, WS_ERROR,
+         WS_CLOSE_NORMAL, WS_CLOSE_GOING_AWAY, WS_CLOSE_NO_STATUS,
+         WS_CLOSE_ABNORMAL, WS_CLOSE_TRY_LATER } from "vyto/net/websocket";
+import { base64_decode } from "vyto/util/mime";
+import { monoMs } from "vyto/util/time";
+
+// Every limit is per connection. 0 turns ping_ms, idle_ms off.
+export class WsLimits {
+    max_message_bytes: int;    // a bigger message is refused with 1009
+    max_queued_bytes: int;     // more unsent than this: closed with 1013
+    ping_ms: int;              // silence before a ping is sent
+    idle_ms: int;              // silence (no pong either) before closing
+    close_timeout_ms: int;     // wait this long for the peer's close frame
+
+    fn init() {
+        this.max_message_bytes = 1048576;
+        this.max_queued_bytes = 1048576;
+        this.ping_ms = 30000;
+        this.idle_ms = 75000;
+        this.close_timeout_ms = 5000;
+    }
+}
+
+// Override what you need. Every callback runs on the server's thread.
+export class WsHandler {
+    virtual fn on_open(c: WsConn) { }
+    virtual fn on_text(c: WsConn, msg: string) { }
+    // `data` is yours to keep.
+    virtual fn on_binary(c: WsConn, data: byte[]) { }
+    // Exactly once per connection that opened. `code` is the close code of the
+    // closing handshake: the peer's when it closed first, ours when we did,
+    // WS_CLOSE_ABNORMAL (1006) when the connection dropped with no close
+    // frame. Sends fail from here on.
+    virtual fn on_close(c: WsConn, code: int, reason: string) { }
+}
+
+const ST_OPEN: int = 0;
+const ST_CLOSING: int = 1;   // our close frame is out; waiting for the peer's
+const ST_DONE: int = 2;      // the close handshake is over; TCP is closing
+
+fn now_ms(): int { return monoMs() as int; }
+
+// One connection. Valid to call after it closed: sends return false.
+export class WsConn {
+    uc: UpgradedConn;
+    hub: weak WebSocketServer;
+    parser: WsParser;
+    conn_id: int;
+    proto: string;
+    tag_s: string;
+    state: int;
+    finished: bool;
+    slot: int;                // index in the hub's list, -1 once removed
+    gone: bool;               // removed while the hub was walking its list
+    last_rx: int;
+    last_ping: int;
+    deadline: int;            // closing: abort the connection at this time
+    code: int;
+    reason: string;
+
+    fn init(uc: UpgradedConn, hub: WebSocketServer, proto: string, tag: string) {
+        this.uc = uc;
+        this.hub = hub;
+        this.parser = new WsParser(true, hub.limits.max_message_bytes);
+        this.conn_id = uc.id();
+        this.proto = proto;
+        this.tag_s = tag;
+        this.state = ST_OPEN;
+        this.finished = false;
+        this.slot = -1;
+        this.gone = false;
+        let t = now_ms();
+        this.last_rx = t;
+        this.last_ping = t;
+        this.deadline = 0;
+        this.code = WS_CLOSE_ABNORMAL;
+        this.reason = "";
+    }
+
+    // Unique within this process for its whole life.
+    fn id(): int { return this.conn_id; }
+    // The subprotocol agreed in the handshake, or "".
+    fn protocol(): string { return this.proto; }
+    // What accept() was given, for the app to name the connection (a user id).
+    fn tag(): string { return this.tag_s; }
+    // The peer's numeric address; behind a proxy it is the proxy's.
+    fn peer(): string { return this.uc.peer(); }
+    // Bytes queued and not yet taken by the socket.
+    fn queued(): int { return this.uc.queued(); }
+    // True until a close starts, from either side.
+    fn isOpen(): bool { return this.state == ST_OPEN && this.uc.isOpen(); }
+
+    // False when the connection is closing, or this send would take its queue
+    // past max_queued_bytes (it is then closed with 1013).
+    fn sendText(s: string): bool {
+        if (this.state != ST_OPEN) { return false; }
+        return this.queue(ws_frame_str(WS_TEXT, s, false));
+    }
+
+    fn sendBinary(b: byte[]): bool {
+        if (this.state != ST_OPEN) { return false; }
+        return this.queue(ws_frame(WS_BINARY, b, false));
+    }
+
+    fn ping(): bool {
+        if (this.state != ST_OPEN) { return false; }
+        return this.queue(ws_frame(WS_PING, this.no_payload(), false));
+    }
+
+    // Start the closing handshake. A code that may not be sent (1005, 1006,
+    // 1015, or outside the ranges RFC 6455 7.4 allows) goes out as 1000. The
+    // reason is cut to 123 bytes.
+    fn close(code: int, reason: string) {
+        if (this.state != ST_OPEN) { return; }
+        let c = code;
+        if (!ws_close_code_valid(c)) { c = WS_CLOSE_NORMAL; }
+        this.code = c;
+        this.reason = reason;
+        this.state = ST_CLOSING;
+        this.deadline = now_ms() + this.close_timeout();
+        let _ = this.uc.sendAll(ws_frame(WS_CLOSE, ws_close_payload(c, reason), false));
+    }
+
+    // ---- the hub's side --------------------------------------------------
+
+    fn no_payload(): byte[] { return this.parser.no_bytes; }
+
+    fn close_timeout(): int {
+        let h = this.hub;
+        if (h == null) { return 5000; }
+        return h.limits.close_timeout_ms;
+    }
+
+    // A frame that is already encoded, as a broadcast hands the same one to
+    // every connection.
+    fn queue(f: byte[]): bool {
+        if (this.state != ST_OPEN) { return false; }
+        let h = this.hub;
+        if (h != null && this.uc.queued() + f.len > h.limits.max_queued_bytes) {
+            // Count only what the socket refused: inside a callback some of
+            // the queue was never offered to it.
+            this.uc.flush();
+            if (this.uc.queued() + f.len > h.limits.max_queued_bytes) {
+                this.close(WS_CLOSE_TRY_LATER, "too slow");
+                return false;
+            }
+        }
+        return this.uc.sendAll(f);
+    }
+
+    // Bytes from the reactor, borrowed for the call: the parser is drained to
+    // WS_NEED before returning, so nothing points into them afterwards.
+    fn take(buf: byte[], off: int, n: int) {
+        if (this.state == ST_DONE) { return; }
+        this.last_rx = now_ms();
+        let p = this.parser;
+        p.feed(buf, off, n);
+        while (true) {
+            let k = p.next();
+            if (k == WS_NEED) { return; }
+            if (k == WS_ERROR) {
+                this.fail(p.errorCode(), p.errorText());
+                return;
+            }
+            if (k == WS_CLOSE) {
+                this.peer_close(p.closeCode(), p.closeReason());
+                return;
+            }
+            // After our close frame only the peer's close matters.
+            if (this.state != ST_OPEN) { continue; }
+            if (k == WS_PING) {
+                let _ = this.queue(ws_frame(WS_PONG, p.payload(), false));
+                continue;
+            }
+            if (k == WS_PONG) { continue; }
+            let h = this.hub;
+            if (h == null) { continue; }
+            if (k == WS_TEXT) { h.handler.on_text(this, p.text()); }
+            else if (k == WS_BINARY) { h.handler.on_binary(this, p.payload()); }
+            if (this.state == ST_DONE) { return; }
+        }
+    }
+
+    // The peer's close: answer it, or it answered ours. Either way the server
+    // closes TCP now, which RFC 6455 7.1.1 asks of the server.
+    fn peer_close(code: int, reason: string) {
+        if (this.state == ST_OPEN) {
+            this.code = code;
+            this.reason = reason;
+            // Echo its code; a close with no code is answered with none.
+            let body = this.no_payload();
+            if (code != WS_CLOSE_NO_STATUS) { body = ws_close_payload(code, ""); }
+            let _ = this.uc.sendAll(ws_frame(WS_CLOSE, body, false));
+        }
+        this.done();
+    }
+
+    // A protocol violation: say why and close, without waiting for a reply.
+    fn fail(code: int, why: string) {
+        if (this.state == ST_OPEN) {
+            this.code = code;
+            this.reason = why;
+            let _ = this.uc.sendAll(ws_frame(WS_CLOSE, ws_close_payload(code, why), false));
+        }
+        this.done();
+    }
+
+    fn done() {
+        this.state = ST_DONE;
+        this.deadline = now_ms() + this.close_timeout();
+        this.uc.close();
+    }
+
+    fn tick(now: int) {
+        if (this.state != ST_OPEN) {
+            // The peer did not answer our close, or does not read what is
+            // queued: stop waiting.
+            if (now >= this.deadline) { this.uc.abort(); }
+            return;
+        }
+        let h = this.hub;
+        if (h == null) { this.close(WS_CLOSE_GOING_AWAY, ""); return; }
+        let L = h.limits;
+        let quiet = now - this.last_rx;
+        if (L.idle_ms > 0 && quiet >= L.idle_ms) {
+            this.close(WS_CLOSE_GOING_AWAY, "idle");
+            return;
+        }
+        if (L.ping_ms > 0 && quiet >= L.ping_ms && now - this.last_ping >= L.ping_ms) {
+            this.last_ping = now;
+            let _ = this.ping();
+        }
+    }
+
+    fn finish() {
+        if (this.finished) { return; }
+        this.finished = true;
+        if (this.state == ST_OPEN) {
+            this.code = WS_CLOSE_ABNORMAL;
+            this.reason = "";
+        }
+        this.state = ST_DONE;
+        let h = this.hub;
+        if (h == null) { return; }
+        h.detach(this);
+        h.handler.on_close(this, this.code, this.reason);
+    }
+}
+
+// The reactor's handler for one connection, between the 101 and on_open.
+class WsSession extends UpgradeHandler {
+    hub: weak WebSocketServer;
+    proto: string;
+    tag: string;
+    ws: WsConn;
+
+    fn init(hub: WebSocketServer, proto: string, tag: string) {
+        this.hub = hub;
+        this.proto = proto;
+        this.tag = tag;
+        this.ws = null;
+    }
+
+    override fn on_open(c: UpgradedConn) {
+        let h = this.hub;
+        if (h == null) { c.abort(); return; }
+        let ws = new WsConn(c, h, this.proto, this.tag);
+        this.ws = ws;
+        h.attach(ws);
+        h.handler.on_open(ws);
+    }
+
+    override fn on_data(c: UpgradedConn, buf: byte[], off: int, n: int) {
+        let ws = this.ws;
+        if (ws != null) { ws.take(buf, off, n); }
+    }
+
+    override fn on_tick(c: UpgradedConn, now_ms: int) {
+        let ws = this.ws;
+        if (ws != null) { ws.tick(now_ms); }
+    }
+
+    override fn on_shutdown(c: UpgradedConn) {
+        let ws = this.ws;
+        if (ws == null) { c.close(); return; }
+        ws.close(WS_CLOSE_GOING_AWAY, "server shutting down");
+    }
+
+    override fn on_close(c: UpgradedConn, reason: int) {
+        let ws = this.ws;
+        if (ws != null) { ws.finish(); }
+    }
+}
+
+export class WebSocketServer {
+    handler: WsHandler;
+    limits: WsLimits;
+    origins: string[];        // lower-cased; empty = same-origin
+    any_origin: bool;
+    protocols: string[];
+    conns: WsConn[];
+    walking: int;             // broadcasts in progress: removal waits
+    gone_n: int;
+
+    fn init(handler: WsHandler) {
+        this.handler = handler;
+        this.limits = new WsLimits();
+        this.origins = [];
+        this.any_origin = false;
+        this.protocols = [];
+        this.conns = [];
+        this.walking = 0;
+        this.gone_n = 0;
+    }
+
+    // Allow exactly these origins ("https://example.com"), instead of the
+    // same-origin default.
+    fn withOrigins(list: string[]): WebSocketServer {
+        this.origins = [];
+        for (let o in list) { this.origins.push(o.trim().to_lower()); }
+        return this;
+    }
+
+    // No Origin check at all: for a server no browser should reach, or one
+    // that authenticates every connection by something other than a cookie.
+    fn allowAnyOrigin(): WebSocketServer {
+        this.any_origin = true;
+        return this;
+    }
+
+    // The subprotocols this server speaks, most preferred first.
+    fn withProtocols(list: string[]): WebSocketServer {
+        this.protocols = list;
+        return this;
+    }
+
+    // max_message_bytes is fixed when a connection opens; the others apply to
+    // every connection at once.
+    fn withLimits(l: WsLimits): WebSocketServer {
+        this.limits = l;
+        return this;
+    }
+
+    // Connections the hub holds: open ones, and closing ones until their close
+    // handshake ends.
+    fn count(): int { return this.conns.len - this.gone_n; }
+
+    // A copy of the connections count() counts.
+    fn connections(): WsConn[] {
+        let out: WsConn[] = [];
+        for (let c in this.conns) {
+            if (!c.gone) { out.push(c); }
+        }
+        return out;
+    }
+
+    // Answer a WebSocket handshake on `res`: true when it upgrades, false when
+    // it refused (the refusal is already on `res`). `tag` is kept on the
+    // connection for the app (c.tag()).
+    fn accept(req: ServerRequest, res: ServerResponse, tag: string = ""): bool {
+        if (req.method() != "GET" || !has_token(req.header("Upgrade"), "websocket")
+            || !has_token(req.header("Connection"), "upgrade")) {
+            let _ = res.text(400, "expected a WebSocket handshake\n");
+            return false;
+        }
+        if (req.header("Sec-WebSocket-Version").trim() != "13") {
+            let _ = res.text(426, "WebSocket version 13 only\n")
+                       .header("Sec-WebSocket-Version", "13");
+            return false;
+        }
+        let key = req.header("Sec-WebSocket-Key").trim();
+        if (!key_ok(key)) {
+            let _ = res.text(400, "bad Sec-WebSocket-Key\n");
+            return false;
+        }
+        if (!this.origin_ok(req)) {
+            let _ = res.text(403, "origin not allowed\n");
+            return false;
+        }
+        let proto = this.pick_protocol(req.header("Sec-WebSocket-Protocol"));
+        let _ = res.header("Upgrade", "websocket")
+                   .header("Connection", "Upgrade")
+                   .header("Sec-WebSocket-Accept", ws_accept_key(key));
+        if (proto.len > 0) { let _ = res.header("Sec-WebSocket-Protocol", proto); }
+        let _ = res.upgradeTo(new WsSession(this, proto, tag));
+        return true;
+    }
+
+    // Queue `s` for every open connection but `skip`; the number it was
+    // queued for. The frame is encoded once.
+    fn broadcastText(s: string, skip: WsConn = null): int {
+        return this.broadcast_frame(ws_frame_str(WS_TEXT, s, false), skip);
+    }
+
+    fn broadcastBinary(b: byte[], skip: WsConn = null): int {
+        return this.broadcast_frame(ws_frame(WS_BINARY, b, false), skip);
+    }
+
+    // Start the closing handshake on every open connection.
+    fn closeAll(code: int, reason: string) {
+        this.walking += 1;
+        let n = this.conns.len;
+        for (let i in 0..n) { this.conns[i].close(code, reason); }
+        this.walking -= 1;
+        this.compact();
+    }
+
+    // ---- internals --------------------------------------------------------
+
+    fn broadcast_frame(f: byte[], skip: WsConn): int {
+        let skip_id = -1;
+        if (skip != null) { skip_id = skip.conn_id; }
+        let sent = 0;
+        this.walking += 1;
+        let n = this.conns.len;
+        for (let i in 0..n) {
+            let c = this.conns[i];
+            if (c.conn_id == skip_id) { continue; }
+            if (c.queue(f)) { sent += 1; }
+        }
+        this.walking -= 1;
+        this.compact();
+        return sent;
+    }
+
+    fn attach(c: WsConn) {
+        c.slot = this.conns.len;
+        this.conns.push(c);
+    }
+
+    // A connection that closed. While a broadcast walks the list it is only
+    // marked, so the walk neither skips nor repeats one.
+    fn detach(c: WsConn) {
+        if (c.slot < 0 || c.gone) { return; }
+        if (this.walking > 0) {
+            c.gone = true;
+            this.gone_n += 1;
+            return;
+        }
+        let last = this.conns.len - 1;
+        let i = c.slot;
+        if (i != last) {
+            let m = this.conns[last];
+            this.conns[i] = m;
+            m.slot = i;
+        }
+        let _ = this.conns.pop();
+        c.slot = -1;
+    }
+
+    fn compact() {
+        if (this.walking > 0 || this.gone_n == 0) { return; }
+        let keep: WsConn[] = [];
+        for (let c in this.conns) {
+            if (c.gone) { c.slot = -1; }
+            else { c.slot = keep.len; keep.push(c); }
+        }
+        this.conns = keep;
+        this.gone_n = 0;
+    }
+
+    fn origin_ok(req: ServerRequest): bool {
+        if (this.any_origin) { return true; }
+        let o = req.header("Origin").trim().to_lower();
+        if (o.len == 0) { return true; }
+        if (this.origins.len > 0) {
+            for (let a in this.origins) { if (a == o) { return true; } }
+            return false;
+        }
+        let at = o.index_of("://");
+        if (at <= 0) { return false; }
+        let scheme = o.slice(0, at);
+        let hp = o.slice(at + 3, o.len);
+        let host = req.header("Host").trim().to_lower();
+        if (hp.len == 0 || host.len == 0) { return false; }
+        if (hp == host) { return true; }
+        // The default port may be written on one side only.
+        if (scheme == "https" && (host == hp + ":443" || hp == host + ":443")) { return true; }
+        if (scheme == "http" && (host == hp + ":80" || hp == host + ":80")) { return true; }
+        return false;
+    }
+
+    fn pick_protocol(offer: string): string {
+        if (this.protocols.len == 0 || offer.len == 0) { return ""; }
+        let offered: string[] = [];
+        for (let o in offer.split(",")) { offered.push(o.trim()); }
+        for (let p in this.protocols) {
+            for (let o in offered) { if (o == p) { return p; } }
+        }
+        return "";
+    }
+}
+
+// A comma-separated header holds `tok`, any case.
+fn has_token(v: string, tok: string): bool {
+    if (v.len == 0) { return false; }
+    for (let part in v.split(",")) {
+        if (part.trim().to_lower() == tok) { return true; }
+    }
+    return false;
+}
+
+// RFC 6455 4.2.1: base64 of 16 bytes, which is 24 characters ending "==".
+fn key_ok(key: string): bool {
+    if (key.len != 24 || !key.ends_with("==")) { return false; }
+    for (let i in 0..22) {
+        let ch = key[i] as int;
+        let ok = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)
+                 || ch == 43 || ch == 47;
+        if (!ok) { return false; }
+    }
+    return base64_decode(key).len == 16;
+}

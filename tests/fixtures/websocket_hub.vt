@@ -1,0 +1,126 @@
+// A hub for tests/suite/websocket.sh.
+//
+//     websocket_hub single|prefork PORT_FILE
+//
+// /ws is same-origin with subprotocols chat.v2 then chat.v1, /list allows only
+// https://good.example, /any allows every origin. Limits come from the
+// environment (WS_PING_MS, WS_IDLE_MS, WS_MAX_MESSAGE, WS_MAX_QUEUED,
+// WS_CLOSE_MS) so one binary serves the protocol checks and the liveness ones.
+//
+// Text commands: "count", "tag", "close" (server closes 4000 bye),
+// "all MSG" (broadcast), "others MSG" (broadcast, not to the sender),
+// "big N" (N binary bytes back); anything else is echoed as "echo:...".
+// Binary is echoed. Plain HTTP: /closes lists every on_close as
+// "id code [reason]", /objs the live WsConn/WsSession/UpgradedConn objects,
+// /queued each connection's unsent bytes, /page a browser client that sends
+// what it saw to /report, read back from /reported.
+import { server, ServerRequest, ServerResponse } from "vyto/net/server";
+import { WebSocketServer, WsHandler, WsConn, WsLimits } from "vyto/net/websocket/server";
+import { socket_listen_on } from "vyto/net/socket";
+import { obj_live } from "vyto/dev/objstats";
+import { getenv, exit } from "vyto/os";
+import { url_decode } from "vyto/util/url";
+
+class Log {
+    closes: string[];
+    report: string;       // what /page saw, sent to /report
+    fn init() { this.closes = []; this.report = ""; }
+}
+
+class Hub extends WsHandler {
+    hub: weak WebSocketServer;
+    log: Log;
+
+    fn init(log: Log) { this.log = log; }
+
+    override fn on_text(c: WsConn, msg: string) {
+        let h = this.hub;
+        if (h == null) { return; }
+        if (msg == "count") { let _ = c.sendText(`count {h.count()}`); }
+        else if (msg == "tag") { let _ = c.sendText(`tag {c.tag()}`); }
+        else if (msg == "proto") { let _ = c.sendText(`proto {c.protocol()}`); }
+        else if (msg == "close") { c.close(4000, "bye"); }
+        else if (msg.starts_with("all ")) {
+            let _ = h.broadcastText(msg.slice(4, msg.len));
+        } else if (msg.starts_with("others ")) {
+            let _ = h.broadcastText(msg.slice(7, msg.len), c);
+        } else if (msg.starts_with("big ")) {
+            let _ = c.sendBinary(bytes(msg.slice(4, msg.len).to_int_or(0)));
+        } else {
+            let _ = c.sendText("echo:" + msg);
+        }
+    }
+
+    override fn on_binary(c: WsConn, data: byte[]) { let _ = c.sendBinary(data); }
+
+    override fn on_close(c: WsConn, code: int, reason: string) {
+        this.log.closes.push(`{c.id()} {code} [{reason}]`);
+    }
+}
+
+
+fn env_int(name: string, d: int): int {
+    let v = getenv(name);
+    if (v.len == 0) { return d; }
+    return v.to_int_or(d);
+}
+
+fn limits(): WsLimits {
+    let L = new WsLimits();
+    L.ping_ms = env_int("WS_PING_MS", 30000);
+    L.idle_ms = env_int("WS_IDLE_MS", 75000);
+    L.max_message_bytes = env_int("WS_MAX_MESSAGE", 1048576);
+    L.max_queued_bytes = env_int("WS_MAX_QUEUED", 1048576);
+    L.close_timeout_ms = env_int("WS_CLOSE_MS", 5000);
+    return L;
+}
+
+fn hub(log: Log): WebSocketServer {
+    let h = new Hub(log);
+    let w = new WebSocketServer(h).withLimits(limits());
+    h.hub = w;
+    return w;
+}
+
+fn main() {
+    let a = args();
+    if (a.len != 2) { print("usage: websocket_hub single|prefork PORT_FILE"); exit(2); }
+    let probe = socket_listen_on("127.0.0.1", 0, 1);
+    if (probe == null) { print("no port"); exit(1); }
+    let port = probe.localPort();
+    probe.close();
+
+    let log = new Log();
+    let ws = hub(log).withProtocols(["chat.v2", "chat.v1"]);
+    let list = hub(log).withOrigins(["https://good.example"]);
+    let any = hub(log).allowAnyOrigin();
+
+    let s = server(port).bindHost("127.0.0.1").withDrainMs(env_int("WS_DRAIN_MS", 5000));
+    s.get("/", (req, res) => { res.text(200, "ok"); });
+    s.get("/ws", (req, res) => { let _ = ws.accept(req, res, req.queryParam("tag")); });
+    s.get("/list", (req, res) => { let _ = list.accept(req, res); });
+    s.get("/any", (req, res) => { let _ = any.accept(req, res); });
+    s.get("/closes", (req, res) => { res.text(200, log.closes.join("\n")); });
+    s.get("/objs", (req, res) => {
+        res.text(200, `WsConn={obj_live("WsConn")} WsSession={obj_live("WsSession")} `
+                      + `UpgradedConn={obj_live("UpgradedConn")} count={ws.count()}`);
+    });
+    // For the browser check: a same-origin page that opens /ws, offering both
+    // subprotocols, and writes what it saw into the page for --dump-dom.
+    let page = file_read("tests/fixtures/websocket_page.html");
+    let html = "no page";
+    if (page != null) { html = page; }
+    s.get("/page", (req, res) => { res.html(200, html); });
+    s.get("/report", (req, res) => { log.report = url_decode(req.queryParam("r")); res.text(200, "ok"); });
+    s.get("/reported", (req, res) => { res.text(200, log.report); });
+    s.get("/queued", (req, res) => {
+        let out = "";
+        for (let c in ws.connections()) { out = out + `{c.id()}:{c.queued()} `; }
+        res.text(200, out);
+    });
+    if (!writefile(a[1], `{port}\n`)) { exit(1); }
+    let ok = false;
+    if (a[0] == "prefork") { ok = s.withWorkers(2).run(); } else { ok = s.runSingle(); }
+    print(`server returned {ok}`);
+    if (!ok) { exit(1); }
+}
