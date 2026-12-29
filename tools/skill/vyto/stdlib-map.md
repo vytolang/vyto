@@ -22,6 +22,7 @@ args is_release byte_comp cthunk`.
 | JSON | `vyto/util/json` | `json_parse` → `JsonValue` (`.get/.at/.asInt/.asString/.isNull`), `jobj/jarr/jstr/jint` + `.stringify()` |
 | CSV, XML, TOML, INI | `vyto/util/csv`, `/xml`, `/toml`, `/ini` | TOML and INI parse into the JSON tree |
 | HTML escaping / generation | `vyto/util/html` | Apps escape by hand with `StringBuilder` for speed |
+| HTML **parsing** (as a browser does) | package `vyto-html/html` (not stdlib: github.com/vytolang/vyto-html) | `html_parse`, `html_parse_fragment`, `HtmlNode` walk/edit/`inner_html`. Never parse HTML with regex or `html_strip_tags`; to sanitise, vytoweb's `lib/sanitize` |
 | Markdown → HTML | `vyto/util/markdown` | |
 | URL parse / encode | `vyto/util/url` | |
 | MIME, base64, multipart | `vyto/util/mime` | |
