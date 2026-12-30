@@ -203,7 +203,7 @@ export class Limits {
 // whose lifetime is the connection's, not yours.
 export const ABORT_CONNECTION_LOST: int = 1;   // EOF, reset, or the peer left
 export const ABORT_TIMEOUT: int = 2;           // idle sweep took the connection
-export const ABORT_TOO_LARGE: int = 3;         // more body arrived than declared
+export const ABORT_TOO_LARGE: int = 3;         // more body arrived than declared, or a pull passed SRC_MAX_CHUNK
 export const ABORT_REJECTED: int = 4;          // this sink returned false
 export const ABORT_SHUTDOWN: int = 5;          // drain budget expired
 export const ABORT_WRITE_FAILED: int = 6;      // the socket died mid-stream
@@ -260,9 +260,14 @@ export class BodySource {
     // sink freshly-allocated chunks to get the same property, and this
     // direction gets it for free by never handing anything back.
     //
-    // A single pull may append at most Limits.stream_chunk_bytes; more than
-    // that is truncated to it, because an unbounded pull would defeat the
-    // bounded output buffer this rides on.
+    // A single pull may append at most SRC_MAX_CHUNK (64 KB), because an
+    // unbounded pull would defeat the bounded output buffer this rides on.
+    // MORE THAN THAT FAILS THE STREAM: nothing of that pull is sent, the
+    // connection closes without the chunked terminator, and on_abort gets
+    // ABORT_TOO_LARGE. Until 2026-12-29 the excess was silently dropped, which
+    // turned one oversized pull into a corrupt body that LOOKED complete
+    // (vytoweb's lib/sse lost a big event's tail and its frame terminator).
+    // A source with more than 64 KB in hand hands it over across pulls.
     virtual fn pull(out: StringBuilder): int { return SRC_END; }
 
     // The stream will NOT complete. Exactly once, on every death path,
@@ -797,9 +802,10 @@ const LINGER_BYTES: int = 1048576;
 // runaway pull is a stall for everybody else.
 const SRC_PULLS_PER_FLUSH: int = 16;
 
-// Ceiling on ONE chunk. Mirrors the inbound stream_chunk_bytes: an unbounded
-// pull would defeat the bounded output buffer this rides on.
-const SRC_MAX_CHUNK: int = 64 * 1024;
+// Ceiling on ONE pull. Mirrors the inbound stream_chunk_bytes: an unbounded
+// pull would defeat the bounded output buffer this rides on. Exported so a
+// source can size its pieces against it; a pull past it fails the stream.
+export const SRC_MAX_CHUNK: int = 64 * 1024;
 
 // Backstop for the blocking path, which drives a source to completion with no
 // loop to hand back to. A source that never says SRC_END would hang serveOnce()
@@ -1167,6 +1173,14 @@ class Conn {
             let verdict = this.body_src.pull(this.src_buf);
 
             let n = this.src_buf.len();
+            // Over the cap: fail, sending none of it. Sending the first 64 KB
+            // would put half an item on the wire; dropping the rest, as this
+            // did until 2026-12-29, made a corrupt body look complete.
+            if (n > SRC_MAX_CHUNK) {
+                let _ = this.drain_out();
+                this.abort_source(ABORT_TOO_LARGE);
+                return -1;
+            }
             // A zero-length pull emits NOTHING. "0\r\n" is the terminator, so
             // an empty data chunk would end the body early and every chunk
             // after it would be read as the head of the next response.
@@ -1175,7 +1189,6 @@ class Conn {
                 // Only bytes count -- an SRC_IDLE that produced nothing must not
                 // keep a wedged stream alive forever.
                 this.src_deadline = mono_ms() + this.idle_budget;
-                if (n > SRC_MAX_CHUNK) { n = SRC_MAX_CHUNK; }
                 this.out.append(hex_of(n)).append("\r\n");
                 this.out.appendPtr(this.src_buf.cstr() as rawptr, n);
                 this.out.append("\r\n");
@@ -2532,12 +2545,14 @@ export class Server {
                 let buf = new StringBuilder(1024);
                 let guard = 0;
                 let failed = false;
+                let too_large = false;
                 while (guard < SRC_BLOCKING_MAX_PULLS) {
                     guard += 1;
                     buf.clear();
                     let verdict = src.pull(buf);
                     let n = buf.len();
-                    if (n > SRC_MAX_CHUNK) { n = SRC_MAX_CHUNK; }
+                    // over the cap fails the stream, as on the reactor path
+                    if (n > SRC_MAX_CHUNK) { too_large = true; break; }
                     if (n > 0) {
                         let piece = new StringBuilder(n + 24);
                         piece.append(hex_of(n)).append("\r\n");
@@ -2550,6 +2565,10 @@ export class Server {
                 }
                 if (failed) {
                     src.on_abort(ABORT_SOURCE_FAILED);
+                    return false;
+                }
+                if (too_large) {
+                    src.on_abort(ABORT_TOO_LARGE);
                     return false;
                 }
                 c.sendText("0\r\n\r\n");

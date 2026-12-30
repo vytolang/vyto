@@ -1,0 +1,83 @@
+// A streamed response whose source hands over MORE than SRC_MAX_CHUNK in one
+// pull, on both paths.
+//
+// Until 2026-12-29 core kept the first 64 KB and silently dropped the rest,
+// then carried on: the body still ended with the chunked terminator, so a
+// truncated body LOOKED complete. That is how vytoweb's lib/sse lost a big
+// event's tail and its frame terminator. Now the oversized pull fails the
+// stream: none of it is sent, the connection closes without the terminator,
+// on_abort fires once with ABORT_TOO_LARGE, and the source is not asked again.
+
+import { server, Server, BodySource, SRC_MORE, SRC_END, SRC_MAX_CHUNK,
+         ABORT_TOO_LARGE } from "vyto/net/server";
+import { socket_connect } from "vyto/net/socket";
+import { StringBuilder } from "vyto/util/text";
+import { LOG_OFF } from "vyto/util/log";
+
+// One small piece, then one over the cap, then (never reached) the end.
+class Big extends BodySource {
+    pulls: int; aborts: int; reason: int;
+    srv: weak Server;
+    fn init() { this.pulls = 0; this.aborts = 0; this.reason = 0; this.srv = null; }
+    override fn pull(out: StringBuilder): int {
+        this.pulls += 1;
+        if (this.pulls == 1) { out.append("row1\n"); return SRC_MORE; }
+        if (this.pulls == 2) {
+            while (out.len() <= SRC_MAX_CHUNK) { out.append("xxxxxxxxxxxxxxxx"); }
+            return SRC_MORE;
+        }
+        out.append("late");
+        return SRC_END;
+    }
+    override fn on_abort(reason: int) {
+        this.aborts += 1;
+        this.reason = reason;
+        let sv = this.srv;
+        if (sv != null) { sv.stop(); }
+    }
+}
+
+
+fn report(name: string, r: string, b: Big) {
+    print(name + " chunked=" + str(r.contains("Transfer-Encoding: chunked")));
+    print(name + " first_piece_sent=" + str(r.contains("row1")));
+    print(name + " oversized_not_sent=" + str(!r.contains("xxxxxxxxxxxxxxxx")));
+    print(name + " no_terminator=" + str(!r.contains("0\r\n\r\n")));
+    print(name + " not_asked_again=" + str(b.pulls == 2 && !r.contains("late")));
+    print(name + " one_abort=" + str(b.aborts == 1));
+    print(name + " reason_too_large=" + str(b.reason == ABORT_TOO_LARGE));
+}
+
+fn main() {
+    // ---- the reactor
+    let src = new Big();
+    let s = server(0);
+    s.withDrainMs(200);
+    s.log.level(LOG_OFF);
+    s.withHandler((req, res) => { res.sendStream(200, src); });
+    src.srv = s;
+    let port = s.bind();
+    let c = socket_connect("127.0.0.1", port);
+    c.setTimeoutMs(5000);
+    c.sendText("GET /export HTTP/1.1\r\nHost: x\r\n\r\n");
+    s.runBound();
+    let r = c.recvText(262144);
+    c.close();
+    report("reactor", r, src);
+
+    // ---- the blocking path, with a request pipelined behind: the cut
+    // connection must not answer it
+    let src2 = new Big();
+    let s2 = server(0);
+    s2.log.level(LOG_OFF);
+    s2.withHandler((req, res) => { res.sendStream(200, src2); });
+    let port2 = s2.bind();
+    let c2 = socket_connect("127.0.0.1", port2);
+    c2.setTimeoutMs(5000);
+    c2.sendText("GET /export HTTP/1.1\r\nHost: x\r\n\r\nGET /again HTTP/1.1\r\nHost: x\r\n\r\n");
+    let _ = s2.serveOnce();
+    let r2 = c2.recvText(262144);
+    c2.close();
+    report("blocking", r2, src2);
+    print("blocking second_unanswered=" + str(r2.index_of("HTTP/1.1 200") == r2.last_index_of("HTTP/1.1 200")));
+}

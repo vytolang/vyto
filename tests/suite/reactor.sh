@@ -48,6 +48,26 @@ else
     fail=1
 fi
 
+# --- a source that hands over more than SRC_MAX_CHUNK in one pull, both paths ---
+#
+# The stream must FAIL (no terminator, ABORT_TOO_LARGE, not asked again), not
+# lose the excess and carry on looking complete, as it did until 2026-12-29.
+# Timeout-wrapped: under the old truncation nothing aborts, so the reactor half
+# never stops.
+got=$(timeout 60 ./vytoc run tests/fixtures/server_stream_too_large.vt 2>&1)
+rc=$?
+if [ "$rc" -eq 124 ]; then
+    echo "FAIL server_stream_too_large (TIMED OUT -- an oversized pull truncated instead of failing?)"
+    fail=1
+elif [ "$got" = "$(cat tests/fixtures/server_stream_too_large.expected)" ]; then
+    echo "PASS server_stream_too_large"
+else
+    echo "FAIL server_stream_too_large"
+    echo "--- expected ---"; cat tests/fixtures/server_stream_too_large.expected
+    echo "--- got ---"; printf '%s\n' "$got"
+    fail=1
+fi
+
 # --- vyto/os/reactor: EINTR — a signal while blocked in epoll_wait ---
 #
 # Needs a REAL external signal: raise(3) from a timer runs after wait() has
